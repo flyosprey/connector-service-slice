@@ -27,6 +27,13 @@
 - No real reconciliation dashboard.
 - Cursor paging is fixture-friendly rather than source-agnostic.
 
+## Operational limitations
+
+- Telemetry counters are in-memory process state; they reset on restart and are not yet exported to Prometheus/OpenTelemetry.
+- Structured transition logs depend on runtime logging configuration and are not shipped to a central sink by default.
+- SQLite remains single-writer oriented, so concurrent worker scale is intentionally bounded for this slice.
+- Ops API endpoints are operational controls without auth in this exercise and must not be internet-exposed as-is.
+
 ## Next production improvements
 
 - Add more source and target connectors.
@@ -34,6 +41,13 @@
 - Add metrics, structured logs, and alerts.
 - Add operator tools for replay and reconciliation.
 - Support more source cursor shapes and async target responses.
+
+## Alerting and SLO notes
+
+- Suggested availability SLO for the core loop: **successful terminalization of scheduled work items within the agreed sync window**.
+- Alert on sustained growth of `sync_transition_retryable_total` and any non-zero `sync_transition_verification_needed_total`.
+- Alert when `sync_transition_final_failed_total` crosses a tenant-defined threshold in a rolling window.
+- Track exported throughput with `sync_transition_exported_total` and compare against scheduler enqueue rate to detect backlog risk.
 
 ## AI and tool usage
 

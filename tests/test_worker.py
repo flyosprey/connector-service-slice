@@ -5,7 +5,8 @@ from sqlalchemy.orm import Session
 
 from invoice_sync.connectors import InvoiceBatch
 from invoice_sync.domain import Invoice
-from invoice_sync.errors import RetryableSyncError
+from invoice_sync.errors import RetryableSyncError, VerificationNeededSyncError
+from invoice_sync.telemetry import MetricsSink
 from invoice_sync.storage import (
     IdempotencyLedgerRow,
     IntegrationBindingRow,
@@ -43,6 +44,25 @@ class _RecordingTarget:
         if self.calls <= self.fail_times:
             raise RetryableSyncError("temporary outage")
 
+        return type("Exported", (), {"target_id": f"target_{invoice.source_id}", "idempotency_key": idempotency_key})()
+
+
+class _ScenarioTarget:
+    """Drive per-invoice export outcomes so telemetry transitions can be validated deterministically."""
+
+    def __init__(self, outcomes: dict[str, str]):
+        """Map source ids to outcomes so one test can cover success and failure transitions."""
+        self.outcomes = outcomes
+
+    def export_invoice(self, invoice: Invoice, idempotency_key: str):
+        """Raise configured outcome errors or return success so transition metrics are observable."""
+        outcome = self.outcomes.get(invoice.source_id, "exported")
+        if outcome == "retryable":
+            raise RetryableSyncError("temporary outage")
+        if outcome == "verification_needed":
+            raise VerificationNeededSyncError("ambiguous remote outcome")
+        if outcome == "permanent_failure":
+            raise RuntimeError("unsupported outcome")
         return type("Exported", (), {"target_id": f"target_{invoice.source_id}", "idempotency_key": idempotency_key})()
 
 
@@ -366,3 +386,57 @@ def test_worker_rolls_back_checkpoint_when_checkpoint_write_fails(tmp_path, monk
         work_row = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1"))
     assert work_row is not None
     assert work_row.status == "in_progress"
+
+
+def test_worker_emits_transition_metrics_for_operational_states(tmp_path, caplog):
+    """Prove worker emits transition counters for claim, export, retryable, verification-needed, and final-failed paths."""
+    caplog.set_level("INFO")
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[
+                    _invoice("tenant_a", "inv_exported"),
+                    _invoice("tenant_a", "inv_retryable"),
+                    _invoice("tenant_a", "inv_verification"),
+                    _invoice("tenant_b", "inv_foreign"),
+                ],
+                next_cursor="4",
+                has_more=False,
+            )
+        }
+    )
+    target = _ScenarioTarget(
+        {
+            "inv_retryable": "retryable",
+            "inv_verification": "verification_needed",
+        }
+    )
+    metrics = MetricsSink()
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+        metrics=metrics,
+        max_attempts=1,
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert metrics.counter("sync_transition_claimed_total") == 4
+    assert metrics.counter("sync_transition_exported_total") == 1
+    assert metrics.counter("sync_transition_retryable_total") == 1
+    assert metrics.counter("sync_transition_verification_needed_total") == 1
+    assert metrics.counter("sync_transition_final_failed_total") == 1
+    transition_logs = [record for record in caplog.records if record.msg == "sync_transition"]
+    assert len(transition_logs) == 8
+    assert all(hasattr(record, "tenant_id") for record in transition_logs)
+    assert {record.transition for record in transition_logs} == {
+        "claimed",
+        "exported",
+        "retryable",
+        "verification_needed",
+        "final_failed",
+    }
