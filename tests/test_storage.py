@@ -2,6 +2,7 @@ from invoice_sync.storage import SQLiteStateStore
 
 
 def test_store_persists_checkpoint_and_mapping(tmp_path):
+    """Prove checkpoints and mappings survive round-trips because sync resume depends on durable state."""
     store = SQLiteStateStore(tmp_path / "sync.db")
     store.initialize()
 
@@ -23,6 +24,7 @@ def test_store_persists_checkpoint_and_mapping(tmp_path):
 
 
 def test_record_mapping_upserts_existing_rows(tmp_path):
+    """Prove repeated mapping writes overwrite cleanly because exports must stay idempotent."""
     store = SQLiteStateStore(tmp_path / "sync.db")
     store.initialize()
 

@@ -51,9 +51,9 @@ def sync_tenant(
             tenant_id,
             source_system,
             target_system,
-            _next_cursor(cursor, batch.next_cursor, len(batch.invoices)),
+            batch.next_cursor,
         )
-        if batch.next_cursor is None:
+        if not batch.has_more:
             break
         cursor = batch.next_cursor
 
@@ -73,10 +73,3 @@ def _export_with_retry(target: TargetConnector, invoice, idempotency_key: str):
         raise last_error
     raise RetryableSyncError("export failed without a retryable error")
 
-
-def _next_cursor(current_cursor: str | None, batch_cursor: str | None, batch_size: int) -> str | None:
-    """Advance the checkpoint so replay starts after the processed page."""
-    if batch_cursor is not None:
-        return batch_cursor
-    current_index = int(current_cursor or 0)
-    return str(current_index + batch_size)

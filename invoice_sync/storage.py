@@ -1,61 +1,72 @@
 from pathlib import Path
-import sqlite3
+
+from sqlalchemy import String, create_engine
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+
+
+class Base(DeclarativeBase):
+    """Declarative ORM base so SQLite tables stay defined in one place."""
+    pass
+
+
+class CheckpointRow(Base):
+    """Persist the last processed cursor per tenant and connector pair so syncs can resume safely."""
+
+    __tablename__ = "checkpoints"
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
+    cursor: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class MappingRow(Base):
+    """Persist source-to-target invoice links so exports remain idempotent and traceable."""
+
+    __tablename__ = "mappings"
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    source_id: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_id: Mapped[str] = mapped_column(String, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
 
 
 class SQLiteStateStore:
+    """Read and write sync state in SQLite so checkpoint and mapping data survive restarts."""
+
     def __init__(self, path: Path):
+        """Create a store bound to a SQLite file so each test or tenant run can isolate state."""
         self.path = Path(path)
+        self.engine = create_engine(f"sqlite+pysqlite:///{self.path}")
 
     def initialize(self) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS checkpoints (
-                    tenant_id TEXT NOT NULL,
-                    source_system TEXT NOT NULL,
-                    target_system TEXT NOT NULL,
-                    cursor TEXT,
-                    PRIMARY KEY (tenant_id, source_system, target_system)
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS mappings (
-                    tenant_id TEXT NOT NULL,
-                    source_system TEXT NOT NULL,
-                    source_id TEXT NOT NULL,
-                    target_system TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    PRIMARY KEY (tenant_id, source_system, source_id, target_system)
-                )
-                """
-            )
+        """Create the ORM tables up front so the sync layer can assume persistence exists."""
+        Base.metadata.create_all(self.engine)
 
     def save_checkpoint(self, tenant_id: str, source_system: str, target_system: str, cursor: str | None) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO checkpoints (tenant_id, source_system, target_system, cursor)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(tenant_id, source_system, target_system)
-                DO UPDATE SET cursor = excluded.cursor
-                """,
-                (tenant_id, source_system, target_system, cursor),
+        """Upsert the latest cursor so a failed run can resume from the same point later."""
+        with Session(self.engine) as session:
+            stmt = sqlite_insert(CheckpointRow).values(
+                tenant_id=tenant_id,
+                source_system=source_system,
+                target_system=target_system,
+                cursor=cursor,
             )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["tenant_id", "source_system", "target_system"],
+                set_={"cursor": stmt.excluded.cursor},
+            )
+            session.execute(stmt)
+            session.commit()
 
     def get_checkpoint(self, tenant_id: str, source_system: str, target_system: str) -> str | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT cursor
-                FROM checkpoints
-                WHERE tenant_id = ? AND source_system = ? AND target_system = ?
-                """,
-                (tenant_id, source_system, target_system),
-            ).fetchone()
-            return None if row is None else row[0]
+        """Read the stored cursor for a tenant and connector pair so the sync engine knows where to continue."""
+        with Session(self.engine) as session:
+            row = session.get(CheckpointRow, (tenant_id, source_system, target_system))
+            return None if row is None else row.cursor
 
     def record_mapping(
         self,
@@ -66,38 +77,32 @@ class SQLiteStateStore:
         target_id: str,
         idempotency_key: str,
     ) -> None:
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO mappings (
-                    tenant_id, source_system, source_id, target_system, target_id, idempotency_key
-                )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(tenant_id, source_system, source_id, target_system)
-                DO UPDATE SET
-                    target_id = excluded.target_id,
-                    idempotency_key = excluded.idempotency_key
-                """,
-                (tenant_id, source_system, source_id, target_system, target_id, idempotency_key),
+        """Upsert the target mapping so the same source invoice is never exported twice."""
+        with Session(self.engine) as session:
+            stmt = sqlite_insert(MappingRow).values(
+                tenant_id=tenant_id,
+                source_system=source_system,
+                source_id=source_id,
+                target_system=target_system,
+                target_id=target_id,
+                idempotency_key=idempotency_key,
             )
+            stmt = stmt.on_conflict_do_update(
+                index_elements=["tenant_id", "source_system", "source_id", "target_system"],
+                set_={
+                    "target_id": stmt.excluded.target_id,
+                    "idempotency_key": stmt.excluded.idempotency_key,
+                },
+            )
+            session.execute(stmt)
+            session.commit()
 
     def get_mapping(
         self, tenant_id: str, source_system: str, source_id: str, target_system: str
     ) -> dict[str, str] | None:
-        with self._connect() as conn:
-            row = conn.execute(
-                """
-                SELECT target_id, idempotency_key
-                FROM mappings
-                WHERE tenant_id = ? AND source_system = ? AND source_id = ? AND target_system = ?
-                """,
-                (tenant_id, source_system, source_id, target_system),
-            ).fetchone()
+        """Fetch the stored target link so replay and dedupe can prove what was already exported."""
+        with Session(self.engine) as session:
+            row = session.get(MappingRow, (tenant_id, source_system, source_id, target_system))
             if row is None:
                 return None
-            return {"target_id": row[0], "idempotency_key": row[1]}
-
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
-        conn.row_factory = sqlite3.Row
-        return conn
+            return {"target_id": row.target_id, "idempotency_key": row.idempotency_key}
