@@ -15,7 +15,7 @@
 - Rate limits are represented with `RateLimitSyncError` so connector adapters can pass HTTP 429 and `Retry-After` details through the shared retry policy.
 - `Retry-After` accepts both delta-seconds and RFC 7231 HTTP-date values.
 - A valid server delay overrides local backoff, while missing, invalid, or expired values fall back to exponential jittered backoff.
-- Retry limits still apply, and exhausted attempts remain retryable so operators can see the failure in telemetry.
+- Retry limits still apply: queued `WorkerService` runs persist exhausted attempts as retryable and emit telemetry, while direct `sync_tenant()` calls re-raise the final retryable error without ledger or metrics persistence.
 
 ## Alternatives considered
 

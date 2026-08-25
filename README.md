@@ -40,8 +40,10 @@ When the server provides a valid future delay, that delay takes precedence
 over local backoff. Missing, invalid, or expired values fall back to the
 existing exponential jittered backoff.
 
-Retry limits still apply. If attempts are exhausted, the invoice remains
-retryable so the failure is visible to operators and telemetry.
+Retry limits still apply. In queued `WorkerService` runs, exhausted attempts
+remain retryable and are persisted/emitted through telemetry. In direct
+`sync_tenant()` calls, the final retryable error is re-raised without ledger
+or metrics persistence.
 
 ## Production-like run
 
