@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .reconcile import reconcile_window as run_reconcile_window
+from .reconcile import semantic_version_sort_key
 from .storage import (
     IdempotencyLedgerRow,
     InvoiceMappingRow,
@@ -42,16 +43,21 @@ def load_invoice_events(
     source_system: str,
     source_invoice_id: str,
     target_system: str,
+    semantic_version: str | None = None,
 ) -> list[dict]:
     """Load tenant-scoped ledger, mapping, and drift events for one invoice trace timeline."""
+    ledger_filter = [
+        IdempotencyLedgerRow.tenant_id == tenant_id,
+        IdempotencyLedgerRow.source_system == source_system,
+        IdempotencyLedgerRow.source_invoice_id == source_invoice_id,
+        IdempotencyLedgerRow.target_system == target_system,
+    ]
+    if semantic_version is not None:
+        ledger_filter.append(IdempotencyLedgerRow.semantic_version == semantic_version)
+
     with Session(store.engine) as session:
         ledger_rows = session.execute(
-            select(IdempotencyLedgerRow).where(
-                IdempotencyLedgerRow.tenant_id == tenant_id,
-                IdempotencyLedgerRow.source_system == source_system,
-                IdempotencyLedgerRow.source_invoice_id == source_invoice_id,
-                IdempotencyLedgerRow.target_system == target_system,
-            )
+            select(IdempotencyLedgerRow).where(*ledger_filter)
         ).scalars().all()
         mapping_row = session.get(
             InvoiceMappingRow,
@@ -63,7 +69,7 @@ def load_invoice_events(
         )
 
     events: list[dict] = []
-    for row in sorted(ledger_rows, key=lambda item: item.semantic_version):
+    for row in sorted(ledger_rows, key=lambda item: semantic_version_sort_key(item.semantic_version)):
         events.append(
             {
                 "event_type": "ledger",
@@ -136,8 +142,14 @@ def create_app(store: SQLiteStateStore) -> FastAPI:
             source_system=request.source_system,
             source_invoice_id=request.source_invoice_id,
             target_system=request.target_system,
+            semantic_version=request.semantic_version,
         )
-        return {"status": "accepted", "request": request.model_dump(), "events": events}
+        return {
+            "status": "accepted",
+            "semantic_version": request.semantic_version,
+            "request": request.model_dump(),
+            "events": events,
+        }
 
     @app.post("/ops/reconcile/window")
     def reconcile_window(request: ReconcileWindowRequest) -> dict:

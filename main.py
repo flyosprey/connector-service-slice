@@ -1,13 +1,14 @@
 from decimal import Decimal
 from pathlib import Path
 import os
-
-from fastapi import FastAPI
+from typing import TYPE_CHECKING
 
 from invoice_sync import FakeTargetConnector, FixtureSourceConnector, Invoice
-from invoice_sync.ops_api import create_app as create_ops_app
 from invoice_sync.storage import SQLiteStateStore
 from invoice_sync.sync import sync_tenant
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
 
 
 def _demo_invoices() -> list[Invoice]:
@@ -55,8 +56,10 @@ def main() -> int:
     return 0
 
 
-def create_api_app() -> FastAPI:
+def create_api_app() -> "FastAPI":
     """Build the Ops API app using the configured SQLite store so it can run in production-like mode."""
+    from invoice_sync.ops_api import create_app as create_ops_app
+
     db_path = Path(os.environ.get("SYNC_DB_PATH", "sync.db"))
     store = SQLiteStateStore(db_path)
     store.initialize()

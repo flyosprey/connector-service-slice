@@ -1,6 +1,7 @@
+from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from invoice_sync.ops_api import ReconcileWindowRequest, ReplayInvoiceRequest, create_app
+from invoice_sync.ops_api import create_app
 from invoice_sync.storage import (
     IdempotencyLedgerRow,
     InvoiceMappingRow,
@@ -14,14 +15,6 @@ def _store(tmp_path):
     store = SQLiteStateStore(tmp_path / "ops.db")
     store.initialize()
     return store
-
-
-def _resolve_endpoint(app, path: str, method: str):
-    """Resolve a FastAPI path operation function so tests can validate behavior without HTTP clients."""
-    for route in app.router.routes:
-        if getattr(route, "path", None) == path and method in getattr(route, "methods", set()):
-            return route.endpoint
-    raise AssertionError(f"endpoint {method} {path} not found")
 
 
 def test_trace_endpoint_returns_invoice_timeline(tmp_path):
@@ -72,15 +65,19 @@ def test_trace_endpoint_returns_invoice_timeline(tmp_path):
         )
         session.commit()
 
-    app = create_app(store)
-    trace = _resolve_endpoint(app, "/ops/trace", "GET")
-    body = trace(
-        tenant_id="tenant_a",
-        source_system="source_a",
-        source_invoice_id="inv_1",
-        target_system="target_a",
+    client = TestClient(create_app(store))
+    response = client.get(
+        "/ops/trace",
+        params={
+            "tenant_id": "tenant_a",
+            "source_system": "source_a",
+            "source_invoice_id": "inv_1",
+            "target_system": "target_a",
+        },
     )
 
+    assert response.status_code == 200
+    body = response.json()
     assert body["tenant_id"] == "tenant_a"
     assert body["source_system"] == "source_a"
     assert body["source_invoice_id"] == "inv_1"
@@ -89,42 +86,76 @@ def test_trace_endpoint_returns_invoice_timeline(tmp_path):
     assert all(event.get("tenant_id") != "tenant_b" for event in body["events"])
 
 
-def test_replay_invoice_endpoint_returns_scoped_trace(tmp_path):
-    """Prove replay endpoint returns scoped timeline so operators can safely inspect replay intent."""
+def test_replay_invoice_endpoint_filters_by_semantic_version(tmp_path):
+    """Prove replay applies semantic_version in query/result instead of ignoring the requested version."""
     store = _store(tmp_path)
     with Session(store.engine) as session:
-        session.add(
-            IdempotencyLedgerRow(
-                tenant_id="tenant_a",
-                source_system="source_a",
-                source_invoice_id="inv_2",
-                target_system="target_a",
-                semantic_version="v1",
-                state="retryable",
-                idempotency_key="tenant_a:source_a:inv_2:v1",
-                target_record_id=None,
-                reason="temporary outage",
-            )
+        session.add_all(
+            [
+                IdempotencyLedgerRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_2",
+                    target_system="target_a",
+                    semantic_version="v1",
+                    state="retryable",
+                    idempotency_key="tenant_a:source_a:inv_2:v1",
+                    target_record_id=None,
+                    reason="temporary outage",
+                ),
+                IdempotencyLedgerRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_2",
+                    target_system="target_a",
+                    semantic_version="v2",
+                    state="exported",
+                    idempotency_key="tenant_a:source_a:inv_2:v2",
+                    target_record_id="target_2",
+                    reason=None,
+                ),
+            ]
         )
         session.commit()
 
-    app = create_app(store)
-    replay = _resolve_endpoint(app, "/ops/replay/invoice", "POST")
-    body = replay(
-        ReplayInvoiceRequest(
-            tenant_id="tenant_a",
-            source_system="source_a",
-            source_invoice_id="inv_2",
-            target_system="target_a",
-            semantic_version="v1",
-        )
+    client = TestClient(create_app(store))
+    response = client.post(
+        "/ops/replay/invoice",
+        json={
+            "tenant_id": "tenant_a",
+            "source_system": "source_a",
+            "source_invoice_id": "inv_2",
+            "target_system": "target_a",
+            "semantic_version": "v2",
+        },
     )
 
+    assert response.status_code == 200
+    body = response.json()
     assert body["status"] == "accepted"
-    assert body["request"]["tenant_id"] == "tenant_a"
-    assert body["request"]["source_system"] == "source_a"
-    assert body["request"]["target_system"] == "target_a"
-    assert any(event["event_type"] == "ledger" for event in body["events"])
+    assert body["request"]["semantic_version"] == "v2"
+    assert body["semantic_version"] == "v2"
+    ledger_events = [event for event in body["events"] if event["event_type"] == "ledger"]
+    assert len(ledger_events) == 1
+    assert ledger_events[0]["semantic_version"] == "v2"
+
+
+def test_replay_invoice_endpoint_validates_payload(tmp_path):
+    """Prove replay endpoint enforces request schema and returns 422 for invalid payloads."""
+    store = _store(tmp_path)
+    client = TestClient(create_app(store))
+
+    response = client.post(
+        "/ops/replay/invoice",
+        json={
+            "tenant_id": "tenant_a",
+            "source_system": "source_a",
+            "target_system": "target_a",
+            "semantic_version": "v2",
+        },
+    )
+
+    assert response.status_code == 422
 
 
 def test_reconcile_window_endpoint_returns_drift_report(tmp_path):
@@ -159,18 +190,20 @@ def test_reconcile_window_endpoint_returns_drift_report(tmp_path):
         )
         session.commit()
 
-    app = create_app(store)
-    reconcile = _resolve_endpoint(app, "/ops/reconcile/window", "POST")
-    body = reconcile(
-        ReconcileWindowRequest(
-            tenant_id="tenant_a",
-            source_system="source_a",
-            target_system="target_a",
-            start_cursor="inv_3",
-            end_cursor="inv_3",
-        )
+    client = TestClient(create_app(store))
+    response = client.post(
+        "/ops/reconcile/window",
+        json={
+            "tenant_id": "tenant_a",
+            "source_system": "source_a",
+            "target_system": "target_a",
+            "start_cursor": "inv_3",
+            "end_cursor": "inv_3",
+        },
     )
 
+    assert response.status_code == 200
+    body = response.json()
     assert body["tenant_id"] == "tenant_a"
     assert body["source_system"] == "source_a"
     assert body["target_system"] == "target_a"
@@ -183,3 +216,21 @@ def test_reconcile_window_endpoint_returns_drift_report(tmp_path):
             "drift_type": "missing_in_target",
         }
     ]
+
+
+def test_reconcile_window_endpoint_validates_payload(tmp_path):
+    """Prove reconcile endpoint returns 422 when required cursor fields are missing."""
+    store = _store(tmp_path)
+    client = TestClient(create_app(store))
+
+    response = client.post(
+        "/ops/reconcile/window",
+        json={
+            "tenant_id": "tenant_a",
+            "source_system": "source_a",
+            "target_system": "target_a",
+            "end_cursor": "inv_3",
+        },
+    )
+
+    assert response.status_code == 422

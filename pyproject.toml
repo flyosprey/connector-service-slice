@@ -17,6 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 test = [
   "pytest>=7.0,<8.0",
+  "httpx2>=2.0,<3.0",
 ]
 
 [tool.pytest.ini_options]

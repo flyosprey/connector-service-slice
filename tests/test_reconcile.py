@@ -4,6 +4,7 @@ from invoice_sync.reconcile import classify_drift, reconcile_window
 from invoice_sync.storage import (
     IdempotencyLedgerRow,
     InvoiceMappingRow,
+    ReconciliationDriftRow,
     SQLiteStateStore,
 )
 
@@ -95,3 +96,112 @@ def test_reconcile_window_respects_tenant_source_target_scope(tmp_path):
         ("inv_2", "missing_in_target"),
         ("inv_3", "mapping_mismatch"),
     }
+
+
+def test_reconcile_window_uses_semantic_version_order_not_lexicographic(tmp_path):
+    """Prove v10 wins over v2 so drift reflects the true latest semantic state."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add_all(
+            [
+                IdempotencyLedgerRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_10",
+                    target_system="target_a",
+                    semantic_version="v2",
+                    state="retryable",
+                    idempotency_key="tenant_a:source_a:inv_10:v2",
+                    target_record_id=None,
+                    reason="temporary outage",
+                ),
+                IdempotencyLedgerRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_10",
+                    target_system="target_a",
+                    semantic_version="v10",
+                    state="exported",
+                    idempotency_key="tenant_a:source_a:inv_10:v10",
+                    target_record_id="target_10",
+                    reason=None,
+                ),
+                InvoiceMappingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_10",
+                    target_system="target_a",
+                    target_record_id="target_10",
+                    idempotency_key="tenant_a:source_a:inv_10:v10",
+                ),
+            ]
+        )
+        session.commit()
+
+    drifts = reconcile_window(
+        store,
+        tenant_id="tenant_a",
+        source_system="source_a",
+        target_system="target_a",
+        start_cursor="inv_10",
+        end_cursor="inv_10",
+    )
+
+    assert drifts == []
+
+
+def test_reconcile_window_closes_existing_drift_when_invoice_becomes_in_sync(tmp_path):
+    """Prove reconciliation closes prior open drift rows when latest state is in sync."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add_all(
+            [
+                IdempotencyLedgerRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_7",
+                    target_system="target_a",
+                    semantic_version="v2",
+                    state="exported",
+                    idempotency_key="tenant_a:source_a:inv_7:v2",
+                    target_record_id="target_7",
+                    reason=None,
+                ),
+                InvoiceMappingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_7",
+                    target_system="target_a",
+                    target_record_id="target_7",
+                    idempotency_key="tenant_a:source_a:inv_7:v2",
+                ),
+                ReconciliationDriftRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    source_invoice_id="inv_7",
+                    target_system="target_a",
+                    drift_type="missing_in_target",
+                    status="open",
+                ),
+            ]
+        )
+        session.commit()
+
+    drifts = reconcile_window(
+        store,
+        tenant_id="tenant_a",
+        source_system="source_a",
+        target_system="target_a",
+        start_cursor="inv_7",
+        end_cursor="inv_7",
+    )
+
+    assert drifts == []
+    with Session(store.engine) as session:
+        row = session.get(
+            ReconciliationDriftRow,
+            ("tenant_a", "source_a", "inv_7", "target_a"),
+        )
+
+    assert row is not None
+    assert row.status == "closed"
