@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from sqlalchemy import String, create_engine
+from sqlalchemy import Boolean, String, create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -10,10 +10,31 @@ class Base(DeclarativeBase):
     pass
 
 
-class CheckpointRow(Base):
-    """Persist the last processed cursor per tenant and connector pair so syncs can resume safely."""
+class TenantRow(Base):
+    """Represent a tenant so all reliability state can stay explicitly tenant-scoped."""
 
-    __tablename__ = "checkpoints"
+    __tablename__ = "tenants"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class IntegrationBindingRow(Base):
+    """Represent one source/target integration binding for a tenant."""
+
+    __tablename__ = "integration_bindings"
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    config: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class SyncCheckpointRow(Base):
+    """Persist the last processed cursor per tenant binding so sync runs can resume safely."""
+
+    __tablename__ = "sync_checkpoints"
 
     tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
     source_system: Mapped[str] = mapped_column(String, primary_key=True)
@@ -21,17 +42,83 @@ class CheckpointRow(Base):
     cursor: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
-class MappingRow(Base):
-    """Persist source-to-target invoice links so exports remain idempotent and traceable."""
+class IdempotencyLedgerRow(Base):
+    """Track per-invoice idempotency transitions for exactly-once export semantics."""
 
-    __tablename__ = "mappings"
+    __tablename__ = "idempotency_ledger"
 
     tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
     source_system: Mapped[str] = mapped_column(String, primary_key=True)
-    source_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_invoice_id: Mapped[str] = mapped_column(String, primary_key=True)
     target_system: Mapped[str] = mapped_column(String, primary_key=True)
-    target_id: Mapped[str] = mapped_column(String, nullable=False)
+    semantic_version: Mapped[str] = mapped_column(String, primary_key=True)
+    state: Mapped[str] = mapped_column(String, nullable=False)
     idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
+    target_record_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    reason: Mapped[str | None] = mapped_column(String, nullable=True)
+
+
+class InvoiceMappingRow(Base):
+    """Persist source-to-target invoice links so exports remain idempotent and traceable."""
+
+    __tablename__ = "invoice_mappings"
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    source_invoice_id: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_record_id: Mapped[str] = mapped_column(String, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class SyncRunRow(Base):
+    """Track tenant-scoped sync run records for operator traceability."""
+
+    __tablename__ = "sync_runs"
+
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    source_system: Mapped[str] = mapped_column(String, nullable=False)
+    target_system: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class SyncAttemptRow(Base):
+    """Track individual sync attempts so retries and failures can be audited."""
+
+    __tablename__ = "sync_attempts"
+
+    attempt_id: Mapped[str] = mapped_column(String, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String, nullable=False)
+    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    source_system: Mapped[str] = mapped_column(String, nullable=False)
+    target_system: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class ReconciliationDriftRow(Base):
+    """Store detected tenant invoice drifts for explicit reconciliation workflows."""
+
+    __tablename__ = "reconciliation_drifts"
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    source_invoice_id: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
+    drift_type: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False, default="open")
+
+
+class WorkItemRow(Base):
+    """Represent tenant-scoped queued work items for scheduler and worker loops."""
+
+    __tablename__ = "work_items"
+
+    work_item_id: Mapped[str] = mapped_column(String, primary_key=True)
+    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
+    source_system: Mapped[str] = mapped_column(String, nullable=False)
+    target_system: Mapped[str] = mapped_column(String, nullable=False)
+    status: Mapped[str] = mapped_column(String, nullable=False)
 
 
 class SQLiteStateStore:
@@ -49,7 +136,7 @@ class SQLiteStateStore:
     def save_checkpoint(self, tenant_id: str, source_system: str, target_system: str, cursor: str | None) -> None:
         """Upsert the latest cursor so a failed run can resume from the same point later."""
         with Session(self.engine) as session:
-            stmt = sqlite_insert(CheckpointRow).values(
+            stmt = sqlite_insert(SyncCheckpointRow).values(
                 tenant_id=tenant_id,
                 source_system=source_system,
                 target_system=target_system,
@@ -65,7 +152,7 @@ class SQLiteStateStore:
     def get_checkpoint(self, tenant_id: str, source_system: str, target_system: str) -> str | None:
         """Read the stored cursor for a tenant and connector pair so the sync engine knows where to continue."""
         with Session(self.engine) as session:
-            row = session.get(CheckpointRow, (tenant_id, source_system, target_system))
+            row = session.get(SyncCheckpointRow, (tenant_id, source_system, target_system))
             return None if row is None else row.cursor
 
     def record_mapping(
@@ -79,18 +166,18 @@ class SQLiteStateStore:
     ) -> None:
         """Upsert the target mapping so the same source invoice is never exported twice."""
         with Session(self.engine) as session:
-            stmt = sqlite_insert(MappingRow).values(
+            stmt = sqlite_insert(InvoiceMappingRow).values(
                 tenant_id=tenant_id,
                 source_system=source_system,
-                source_id=source_id,
+                source_invoice_id=source_id,
                 target_system=target_system,
-                target_id=target_id,
+                target_record_id=target_id,
                 idempotency_key=idempotency_key,
             )
             stmt = stmt.on_conflict_do_update(
-                index_elements=["tenant_id", "source_system", "source_id", "target_system"],
+                index_elements=["tenant_id", "source_system", "source_invoice_id", "target_system"],
                 set_={
-                    "target_id": stmt.excluded.target_id,
+                    "target_record_id": stmt.excluded.target_record_id,
                     "idempotency_key": stmt.excluded.idempotency_key,
                 },
             )
@@ -102,7 +189,7 @@ class SQLiteStateStore:
     ) -> dict[str, str] | None:
         """Fetch the stored target link so replay and dedupe can prove what was already exported."""
         with Session(self.engine) as session:
-            row = session.get(MappingRow, (tenant_id, source_system, source_id, target_system))
+            row = session.get(InvoiceMappingRow, (tenant_id, source_system, source_id, target_system))
             if row is None:
                 return None
-            return {"target_id": row.target_id, "idempotency_key": row.idempotency_key}
+            return {"target_id": row.target_record_id, "idempotency_key": row.idempotency_key}
