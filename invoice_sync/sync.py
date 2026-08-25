@@ -1,3 +1,6 @@
+import random
+import time
+
 from pydantic import BaseModel, ConfigDict
 
 from .connectors import SourceConnector, TargetConnector
@@ -63,13 +66,33 @@ def sync_tenant(
 def _export_with_retry(target: TargetConnector, invoice, idempotency_key: str):
     """Retry temporary export failures a few times so transient outages do not corrupt state."""
     last_error: RetryableSyncError | None = None
-    for _ in range(3):
+    for attempt in range(1, 4):
         try:
             return target.export_invoice(invoice, idempotency_key)
         except RetryableSyncError as error:
             last_error = error
+            if attempt < 3:
+                delay = calculate_retry_delay(
+                    attempt_index=attempt,
+                    base_delay_seconds=0.2,
+                    jitter_ratio=0.2,
+                    random_value=random.random(),
+                )
+                time.sleep(delay)
 
     if last_error is not None:
         raise last_error
     raise RetryableSyncError("export failed without a retryable error")
 
+
+def calculate_retry_delay(
+    *,
+    attempt_index: int,
+    base_delay_seconds: float,
+    jitter_ratio: float,
+    random_value: float,
+) -> float:
+    """Compute exponential jittered backoff so concurrent retries spread out instead of stampeding."""
+    backoff = base_delay_seconds * (2 ** (attempt_index - 1))
+    jitter_multiplier = 1 + max(0.0, jitter_ratio) * max(0.0, min(1.0, random_value))
+    return backoff * jitter_multiplier

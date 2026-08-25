@@ -1,0 +1,201 @@
+from dataclasses import dataclass
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from invoice_sync.connectors import InvoiceBatch
+from invoice_sync.domain import Invoice
+from invoice_sync.errors import RetryableSyncError
+from invoice_sync.storage import (
+    IdempotencyLedgerRow,
+    IntegrationBindingRow,
+    SQLiteStateStore,
+    TenantRow,
+    WorkItemRow,
+)
+from invoice_sync.worker import WorkerService
+
+
+@dataclass
+class _StaticSource:
+    """Provide fixed pages keyed by cursor so worker tests can exercise deterministic pagination."""
+
+    pages: dict[str | None, InvoiceBatch]
+
+    def fetch_invoices(self, cursor: str | None = None) -> InvoiceBatch:
+        """Return the page for the cursor so tests can control terminal and non-terminal outcomes."""
+        return self.pages[cursor]
+
+
+class _RecordingTarget:
+    """Record export attempts so worker tests can assert retries and tenant-safe behavior."""
+
+    def __init__(self, fail_times: int = 0):
+        """Configure transient failures so retry logic can be validated without network calls."""
+        self.fail_times = fail_times
+        self.calls = 0
+        self.keys: list[str] = []
+
+    def export_invoice(self, invoice: Invoice, idempotency_key: str):
+        """Fail configured attempts then succeed to simulate retryable target instability."""
+        self.calls += 1
+        self.keys.append(idempotency_key)
+        if self.calls <= self.fail_times:
+            raise RetryableSyncError("temporary outage")
+
+        return type("Exported", (), {"target_id": f"target_{invoice.source_id}", "idempotency_key": idempotency_key})()
+
+
+
+def _store(tmp_path):
+    """Create isolated store so worker tests can verify durable transitions and checkpoint writes."""
+    store = SQLiteStateStore(tmp_path / "worker.db")
+    store.initialize()
+    return store
+
+
+def _invoice(tenant_id: str, source_id: str) -> Invoice:
+    """Build normalized invoice fixtures so worker tests stay focused on orchestration behavior."""
+    return Invoice(
+        tenant_id=tenant_id,
+        source_system="source_a",
+        source_id=source_id,
+        number=f"INV-{source_id}",
+        customer_ref="cust_1",
+        currency="EUR",
+        status="open",
+        total_amount=100,
+    )
+
+
+def _seed_binding_and_item(store: SQLiteStateStore, work_item_id: str = "w1") -> None:
+    """Insert one active binding and pending work item so tests can call worker.process_next directly."""
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.add(
+            WorkItemRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                work_item_id=work_item_id,
+                status="pending",
+            )
+        )
+        session.commit()
+
+
+def test_worker_processes_page_writes_mappings_and_advances_checkpoint_after_terminalization(tmp_path):
+    """Prove worker marks exports terminal and advances checkpoint only after the whole page is terminal."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1"), _invoice("tenant_a", "inv_2")],
+                next_cursor="2",
+                has_more=False,
+            )
+        }
+    )
+    target = _RecordingTarget()
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert store.get_checkpoint("tenant_a", "source_a", "target_a") == "2"
+    assert store.get_mapping("tenant_a", "source_a", "inv_1", "target_a") is not None
+    assert store.get_mapping("tenant_a", "source_a", "inv_2", "target_a") is not None
+
+    with Session(store.engine) as session:
+        states = session.execute(select(IdempotencyLedgerRow.state).order_by(IdempotencyLedgerRow.source_invoice_id)).scalars().all()
+        work_status = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1")).status
+
+    assert states == ["exported", "exported"]
+    assert work_status == "completed"
+
+
+def test_worker_retries_retryable_failures_with_jittered_backoff_and_keeps_checkpoint_when_non_terminal(tmp_path):
+    """Prove retryable exhaustion records retryable state, uses jittered backoff, and blocks checkpoint advance."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _RecordingTarget(fail_times=10)
+    delays: list[float] = []
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+        max_attempts=3,
+        base_backoff_seconds=0.1,
+        jitter_ratio=0.5,
+        sleep_fn=delays.append,
+        random_fn=lambda: 0.5,
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert store.get_checkpoint("tenant_a", "source_a", "target_a") is None
+    with Session(store.engine) as session:
+        row = session.get(IdempotencyLedgerRow, ("tenant_a", "source_a", "inv_1", "target_a", "v1"))
+        work_status = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1")).status
+
+    assert row is not None
+    assert row.state == "retryable"
+    assert work_status == "pending"
+    assert len(delays) == 2
+    assert delays[0] > 0
+    assert delays[1] > delays[0]
+
+
+def test_worker_enforces_tenant_safe_scope_for_invoice_processing(tmp_path):
+    """Prove worker never writes cross-tenant data even if a connector returns a foreign-tenant invoice."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_b", "inv_foreign")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _RecordingTarget()
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert target.calls == 0
+    assert store.get_mapping("tenant_b", "source_a", "inv_foreign", "target_a") is None
+    with Session(store.engine) as session:
+        ledger_row = session.get(IdempotencyLedgerRow, ("tenant_a", "source_a", "inv_foreign", "target_a", "v1"))
+    assert ledger_row is not None
+    assert ledger_row.state == "permanent_failure"
