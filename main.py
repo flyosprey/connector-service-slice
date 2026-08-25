@@ -2,7 +2,10 @@ from decimal import Decimal
 from pathlib import Path
 import os
 
+from fastapi import FastAPI
+
 from invoice_sync import FakeTargetConnector, FixtureSourceConnector, Invoice
+from invoice_sync.ops_api import create_app as create_ops_app
 from invoice_sync.storage import SQLiteStateStore
 from invoice_sync.sync import sync_tenant
 
@@ -50,6 +53,14 @@ def main() -> int:
     )
     print(f"exported={result.exported_count} skipped={result.skipped_count}")
     return 0
+
+
+def create_api_app() -> FastAPI:
+    """Build the Ops API app using the configured SQLite store so it can run in production-like mode."""
+    db_path = Path(os.environ.get("SYNC_DB_PATH", "sync.db"))
+    store = SQLiteStateStore(db_path)
+    store.initialize()
+    return create_ops_app(store)
 
 
 if __name__ == "__main__":
