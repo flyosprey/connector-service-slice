@@ -1,3 +1,10 @@
+import pytest
+
+from invoice_sync.errors import (
+    IdempotencyKeyMismatchError,
+    InvalidLedgerTransitionError,
+    LedgerValidationError,
+)
 from invoice_sync.ledger import LedgerService
 from invoice_sync.storage import SQLiteStateStore
 
@@ -34,6 +41,57 @@ def test_ledger_claim_is_unique_per_semantic_key(tmp_path):
     assert first.state == "claimed"
     assert second.state == "claimed"
     assert first.ledger_id == second.ledger_id
+
+
+def test_ledger_claim_existing_row_returns_stable_ledger_id(tmp_path):
+    """Prove claim returns the same durable row identity even after state changes."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    first = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+    ledger.mark_exported(first, target_record_id="target_1")
+
+    claimed_again = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+
+    assert claimed_again.ledger_id == first.ledger_id
+    assert claimed_again.state == "exported"
+
+
+def test_ledger_claim_rejects_idempotency_key_mismatch(tmp_path):
+    """Prove semantic-key reuse with a different idempotency key fails loudly."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+
+    with pytest.raises(IdempotencyKeyMismatchError):
+        ledger.claim(
+            "tenant_a",
+            "source_a",
+            "inv_1",
+            "target_a",
+            "v1",
+            idempotency_key="tenant_a:source_a:inv_1:v2",
+        )
 
 
 def test_ledger_claim_allows_different_tenants_for_same_invoice(tmp_path):
@@ -120,3 +178,60 @@ def test_ledger_mark_verification_needed_sets_ambiguous_state(tmp_path):
 
     assert updated.state == "verification_needed"
     assert updated.reason == "timeout after remote commit"
+
+
+def test_ledger_disallows_transitions_from_terminal_states(tmp_path):
+    """Prove terminal states block illegal transitions that would violate replay invariants."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    row = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+    exported = ledger.mark_exported(row, target_record_id="target_1")
+
+    with pytest.raises(InvalidLedgerTransitionError):
+        ledger.mark_retryable(exported, reason="should not retry exported invoice")
+
+    failed = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_2",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_2:v1",
+    )
+    failed = ledger.mark_permanent_failure(failed, reason="invalid payload")
+
+    with pytest.raises(InvalidLedgerTransitionError):
+        ledger.mark_exported(failed, target_record_id="target_2")
+
+
+def test_ledger_validates_transition_inputs(tmp_path):
+    """Prove state transitions reject blank target ids and failure reasons."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    row = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+
+    with pytest.raises(LedgerValidationError):
+        ledger.mark_exported(row, target_record_id=" ")
+
+    with pytest.raises(LedgerValidationError):
+        ledger.mark_retryable(row, reason="")
+
+    with pytest.raises(LedgerValidationError):
+        ledger.mark_permanent_failure(row, reason="   ")
+
+    with pytest.raises(LedgerValidationError):
+        ledger.mark_verification_needed(row, reason="")

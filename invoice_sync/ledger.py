@@ -1,7 +1,13 @@
 from dataclasses import dataclass
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .errors import (
+    IdempotencyKeyMismatchError,
+    InvalidLedgerTransitionError,
+    LedgerValidationError,
+)
 from .storage import IdempotencyLedgerRow, SQLiteStateStore
 
 
@@ -34,6 +40,16 @@ class LedgerEntry:
 class LedgerService:
     """Own idempotency transitions in one place so exactly-once export rules stay consistent."""
 
+    _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+        "claimed": {"exported", "retryable", "permanent_failure", "verification_needed"},
+        "retryable": {"exported", "retryable", "permanent_failure", "verification_needed"},
+        "verification_needed": {"exported", "retryable", "permanent_failure", "verification_needed"},
+        "exported": {"exported"},
+        "permanent_failure": {"permanent_failure"},
+    }
+
+    _FAILURE_STATES = {"retryable", "permanent_failure", "verification_needed"}
+
     def __init__(self, store: SQLiteStateStore):
         """Bind the state machine to a durable store so transitions survive process restarts."""
         self.store = store
@@ -64,7 +80,14 @@ class LedgerService:
                     reason=None,
                 )
                 session.add(row)
-                session.commit()
+                try:
+                    session.commit()
+                except IntegrityError:
+                    session.rollback()
+                    row = session.get(IdempotencyLedgerRow, key)
+            if row is None:
+                raise LedgerValidationError("Failed to create or fetch ledger row for claim")
+            self._validate_idempotency_key_match(row, idempotency_key)
             return self._to_entry(row)
 
     def mark_exported(self, ledger_row: LedgerEntry | IdempotencyLedgerRow, target_record_id: str) -> LedgerEntry:
@@ -92,17 +115,43 @@ class LedgerService:
         reason: str | None,
     ) -> LedgerEntry:
         """Persist a state transition by composite key so tenant-safe idempotency boundaries remain intact."""
+        if state == "exported":
+            self._require_non_empty(target_record_id, "target_record_id")
+        if state in self._FAILURE_STATES:
+            self._require_non_empty(reason, "reason")
+
         key = self._ledger_key(ledger_row)
         with Session(self.store.engine) as session:
             row = session.get(IdempotencyLedgerRow, key)
             if row is None:
                 raise ValueError("Ledger row does not exist for provided key")
+            self._validate_transition(row.state, state)
 
             row.state = state
             row.target_record_id = target_record_id
             row.reason = reason
             session.commit()
             return self._to_entry(row)
+
+    def _validate_idempotency_key_match(self, row: IdempotencyLedgerRow, idempotency_key: str) -> None:
+        """Reject semantic-key collisions with different idempotency keys to preserve replay determinism."""
+        if row.idempotency_key != idempotency_key:
+            raise IdempotencyKeyMismatchError(
+                "idempotency_key does not match existing ledger row for semantic key"
+            )
+
+    def _validate_transition(self, from_state: str, to_state: str) -> None:
+        """Enforce legal transitions so terminal states remain immutable unless explicitly allowed."""
+        allowed = self._ALLOWED_TRANSITIONS.get(from_state, set())
+        if to_state not in allowed:
+            raise InvalidLedgerTransitionError(
+                f"Invalid ledger transition: {from_state} -> {to_state}"
+            )
+
+    def _require_non_empty(self, value: str | None, field_name: str) -> None:
+        """Require non-blank transition metadata fields so downstream replay logic has usable values."""
+        if value is None or not value.strip():
+            raise LedgerValidationError(f"{field_name} must be non-empty")
 
     def _ledger_key(
         self, ledger_row: LedgerEntry | IdempotencyLedgerRow
