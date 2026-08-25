@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from sqlalchemy import Boolean, String, create_engine
+from sqlalchemy import Boolean, ForeignKeyConstraint, String, create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -76,10 +76,10 @@ class SyncRunRow(Base):
 
     __tablename__ = "sync_runs"
 
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
     run_id: Mapped[str] = mapped_column(String, primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
-    source_system: Mapped[str] = mapped_column(String, nullable=False)
-    target_system: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, nullable=False)
 
 
@@ -88,11 +88,23 @@ class SyncAttemptRow(Base):
 
     __tablename__ = "sync_attempts"
 
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "source_system", "target_system", "run_id"],
+            [
+                "sync_runs.tenant_id",
+                "sync_runs.source_system",
+                "sync_runs.target_system",
+                "sync_runs.run_id",
+            ],
+        ),
+    )
+
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
+    run_id: Mapped[str] = mapped_column(String, primary_key=True)
     attempt_id: Mapped[str] = mapped_column(String, primary_key=True)
-    run_id: Mapped[str] = mapped_column(String, nullable=False)
-    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
-    source_system: Mapped[str] = mapped_column(String, nullable=False)
-    target_system: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, nullable=False)
 
 
@@ -114,10 +126,10 @@ class WorkItemRow(Base):
 
     __tablename__ = "work_items"
 
+    tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
+    source_system: Mapped[str] = mapped_column(String, primary_key=True)
+    target_system: Mapped[str] = mapped_column(String, primary_key=True)
     work_item_id: Mapped[str] = mapped_column(String, primary_key=True)
-    tenant_id: Mapped[str] = mapped_column(String, nullable=False)
-    source_system: Mapped[str] = mapped_column(String, nullable=False)
-    target_system: Mapped[str] = mapped_column(String, nullable=False)
     status: Mapped[str] = mapped_column(String, nullable=False)
 
 
