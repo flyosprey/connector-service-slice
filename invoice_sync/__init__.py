@@ -7,6 +7,5 @@ from .connectors import (
     TargetConnector,
 )
 from .domain import Invoice, normalize_invoice_payload
-from .domain.errors import PermanentSyncError, RetryableSyncError
+from .domain.errors import PermanentSyncError, RateLimitSyncError, RetryableSyncError
 from .services.sync import SyncResult, sync_tenant
-

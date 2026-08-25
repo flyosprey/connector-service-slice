@@ -12,6 +12,10 @@
 - Pydantic adds a little ceremony, but it keeps the models explicit and consistent.
 - SQLAlchemy ORM is heavier than raw sqlite3, but it makes the persistence layer easier to extend later.
 - Cursor handling is intentionally simple because the exercise focuses on sync behavior, not source API diversity.
+- Rate limits are represented with `RateLimitSyncError` so connector adapters can pass HTTP 429 and `Retry-After` details through the shared retry policy.
+- `Retry-After` accepts both delta-seconds and RFC 7231 HTTP-date values.
+- A valid server delay overrides local backoff, while missing, invalid, or expired values fall back to exponential jittered backoff.
+- Retry limits still apply: queued `WorkerService` runs persist exhausted attempts as retryable and emit telemetry, while direct `sync_tenant()` calls re-raise the final retryable error without ledger or metrics persistence.
 
 ## Alternatives considered
 
@@ -22,7 +26,7 @@
 ## Known limitations
 
 - Only one connector pair is implemented.
-- No background jobs or queues.
+- No distributed queue or managed worker platform.
 - No production auth or secret storage.
 - No real reconciliation dashboard.
 - Cursor paging is fixture-friendly rather than source-agnostic.
@@ -38,8 +42,8 @@
 
 - Add more source and target connectors.
 - Move local state to a managed database.
-- Add metrics, structured logs, and alerts.
-- Add operator tools for replay and reconciliation.
+- Harden and export the existing in-memory metrics and structured logs, plus alerts.
+- Implement actual replay execution beyond the current acknowledge-and-return-timeline endpoint, while retaining reconciliation improvements if appropriate.
 - Support more source cursor shapes and async target responses.
 
 ## Alerting and SLO notes

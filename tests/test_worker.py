@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from invoice_sync.connectors import InvoiceBatch
 from invoice_sync.domain import Invoice
-from invoice_sync.domain.errors import RetryableSyncError, VerificationNeededSyncError
+from invoice_sync.domain.errors import RateLimitSyncError, RetryableSyncError, VerificationNeededSyncError
 from invoice_sync.services.telemetry import MetricsSink
 from invoice_sync.repositories.sync_state import (
     IdempotencyLedgerRow,
@@ -12,6 +12,7 @@ from invoice_sync.repositories.sync_state import (
     TenantRow,
     WorkItemRow,
 )
+from invoice_sync.services.sync import calculate_retry_delay
 from invoice_sync.services.worker import WorkerService
 
 
@@ -42,6 +43,23 @@ class _RecordingTarget:
         self.keys.append(idempotency_key)
         if self.calls <= self.fail_times:
             raise RetryableSyncError("temporary outage")
+
+        return type("Exported", (), {"target_id": f"target_{invoice.source_id}", "idempotency_key": idempotency_key})()
+
+
+class _RateLimitedTarget:
+    """Raise a rate-limit once so worker tests can verify Retry-After handling."""
+
+    def __init__(self, retry_after: str):
+        """Store the server hint so the first export can surface it to retry logic."""
+        self.retry_after = retry_after
+        self.calls = 0
+
+    def export_invoice(self, invoice: Invoice, idempotency_key: str):
+        """Fail once with a rate-limit error, then return a successful export."""
+        self.calls += 1
+        if self.calls == 1:
+            raise RateLimitSyncError("rate limited", retry_after=self.retry_after)
 
         return type("Exported", (), {"target_id": f"target_{invoice.source_id}", "idempotency_key": idempotency_key})()
 
@@ -187,6 +205,79 @@ def test_worker_retries_retryable_failures_with_jittered_backoff_and_keeps_check
     assert len(delays) == 2
     assert delays[0] > 0
     assert delays[1] > delays[0]
+
+
+def test_worker_uses_retry_after_seconds_hint_before_resuming_export(tmp_path):
+    """Prove worker sleeps for the server-directed delay because rate limits should override backoff."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _RateLimitedTarget("5")
+    delays: list[float] = []
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+        max_attempts=3,
+        base_backoff_seconds=0.1,
+        jitter_ratio=0.5,
+        sleep_fn=delays.append,
+        random_fn=lambda: 0.5,
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert target.calls == 2
+    assert delays == [5.0]
+
+
+def test_worker_falls_back_to_configured_exponential_delay_for_malformed_retry_after(tmp_path):
+    """Prove malformed Retry-After hints fall back to client backoff because the header is unusable."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _RateLimitedTarget("not-a-delay")
+    delays: list[float] = []
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+        max_attempts=3,
+        base_backoff_seconds=0.1,
+        jitter_ratio=0.5,
+        sleep_fn=delays.append,
+        random_fn=lambda: 0.5,
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert target.calls == 2
+    assert delays == [
+        calculate_retry_delay(
+            attempt_index=1,
+            base_delay_seconds=0.1,
+            jitter_ratio=0.5,
+            random_value=0.5,
+        )
+    ]
 
 
 def test_worker_enforces_tenant_safe_scope_for_invoice_processing(tmp_path):
