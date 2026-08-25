@@ -44,11 +44,12 @@ class LedgerService:
         "claimed": {"exported", "retryable", "permanent_failure", "verification_needed"},
         "retryable": {"exported", "retryable", "permanent_failure", "verification_needed"},
         "verification_needed": {"exported", "retryable", "permanent_failure", "verification_needed"},
-        "exported": {"exported"},
-        "permanent_failure": {"permanent_failure"},
+        "exported": set(),
+        "permanent_failure": set(),
     }
 
     _FAILURE_STATES = {"retryable", "permanent_failure", "verification_needed"}
+    _TERMINAL_STATES = {"exported", "permanent_failure"}
 
     def __init__(self, store: SQLiteStateStore):
         """Bind the state machine to a durable store so transitions survive process restarts."""
@@ -125,6 +126,16 @@ class LedgerService:
             row = session.get(IdempotencyLedgerRow, key)
             if row is None:
                 raise ValueError("Ledger row does not exist for provided key")
+            if row.state in self._TERMINAL_STATES:
+                if (
+                    row.state == state
+                    and row.target_record_id == target_record_id
+                    and row.reason == reason
+                ):
+                    return self._to_entry(row)
+                raise InvalidLedgerTransitionError(
+                    f"Invalid ledger transition: {row.state} -> {state}"
+                )
             self._validate_transition(row.state, state)
 
             row.state = state

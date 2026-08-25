@@ -211,6 +211,63 @@ def test_ledger_disallows_transitions_from_terminal_states(tmp_path):
         ledger.mark_exported(failed, target_record_id="target_2")
 
 
+def test_ledger_allows_idempotent_terminal_noop_for_exported(tmp_path):
+    """Prove terminal exported rows allow exact idempotent replays without mutating audit fields."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    row = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+    exported = ledger.mark_exported(row, target_record_id="target_1")
+
+    replayed = ledger.mark_exported(exported, target_record_id="target_1")
+
+    assert replayed.state == "exported"
+    assert replayed.target_record_id == "target_1"
+    assert replayed.reason is None
+
+
+def test_ledger_rejects_terminal_exported_payload_changes(tmp_path):
+    """Prove exported rows reject replay attempts that change terminal payload data."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    row = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+    exported = ledger.mark_exported(row, target_record_id="target_1")
+
+    with pytest.raises(InvalidLedgerTransitionError):
+        ledger.mark_exported(exported, target_record_id="target_2")
+
+
+def test_ledger_rejects_terminal_permanent_failure_reason_overwrite(tmp_path):
+    """Prove permanent-failure rows are immutable and reject reason overwrites."""
+    store = _store(tmp_path)
+    ledger = LedgerService(store)
+    row = ledger.claim(
+        "tenant_a",
+        "source_a",
+        "inv_1",
+        "target_a",
+        "v1",
+        idempotency_key="tenant_a:source_a:inv_1:v1",
+    )
+    failed = ledger.mark_permanent_failure(row, reason="invalid payload")
+
+    with pytest.raises(InvalidLedgerTransitionError):
+        ledger.mark_permanent_failure(failed, reason="different reason")
+
+
 def test_ledger_validates_transition_inputs(tmp_path):
     """Prove state transitions reject blank target ids and failure reasons."""
     store = _store(tmp_path)
