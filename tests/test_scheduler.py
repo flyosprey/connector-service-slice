@@ -1,7 +1,7 @@
 from sqlalchemy.orm import Session
 
 from invoice_sync.scheduler import SchedulerService
-from invoice_sync.storage import IntegrationBindingRow, SQLiteStateStore, TenantRow
+from invoice_sync.storage import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
 
 
 def _store(tmp_path):
@@ -55,3 +55,77 @@ def test_scheduler_enqueues_work_per_active_binding(tmp_path):
     assert items[0].source_system == "source_a"
     assert items[0].target_system == "target_a"
     assert items[0].status == "pending"
+
+
+def test_scheduler_does_not_enqueue_duplicate_pending_or_in_progress_items(tmp_path):
+    """Prove scheduler skips bindings that already have active queued work to prevent duplicate processing."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.add_all(
+            [
+                IntegrationBindingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_b",
+                    target_system="target_b",
+                    is_active=True,
+                    config=None,
+                ),
+                IntegrationBindingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_c",
+                    target_system="target_c",
+                    is_active=True,
+                    config=None,
+                ),
+            ]
+        )
+        session.add_all(
+            [
+                # Existing active work should block duplicate scheduling.
+                WorkItemRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    target_system="target_a",
+                    work_item_id="existing_pending",
+                    status="pending",
+                ),
+                WorkItemRow(
+                    tenant_id="tenant_a",
+                    source_system="source_b",
+                    target_system="target_b",
+                    work_item_id="existing_in_progress",
+                    status="in_progress",
+                ),
+                # Completed work should not block scheduling a new run.
+                WorkItemRow(
+                    tenant_id="tenant_a",
+                    source_system="source_c",
+                    target_system="target_c",
+                    work_item_id="old_completed",
+                    status="completed",
+                ),
+            ]
+        )
+        session.commit()
+
+    scheduler = SchedulerService(store)
+
+    enqueued = scheduler.plan_once()
+    pending_items = scheduler.list_pending_items()
+
+    assert enqueued == 1
+    assert len(pending_items) == 2
+    assert {(item.source_system, item.target_system, item.status) for item in pending_items} == {
+        ("source_a", "target_a", "pending"),
+        ("source_c", "target_c", "pending"),
+    }

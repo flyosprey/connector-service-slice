@@ -30,6 +30,16 @@ class SchedulerService:
         enqueued = 0
         with Session(self.store.engine) as session:
             for binding in session.execute(self._active_binding_query()).scalars().all():
+                existing_active = session.execute(
+                    select(WorkItemRow.work_item_id).where(
+                        WorkItemRow.tenant_id == binding.tenant_id,
+                        WorkItemRow.source_system == binding.source_system,
+                        WorkItemRow.target_system == binding.target_system,
+                        WorkItemRow.status.in_(("pending", "in_progress")),
+                    )
+                ).first()
+                if existing_active is not None:
+                    continue
                 session.add(
                     WorkItemRow(
                         tenant_id=binding.tenant_id,

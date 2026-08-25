@@ -2,7 +2,7 @@ import random
 import time
 from dataclasses import dataclass
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .connectors import SourceConnector, TargetConnector
@@ -60,17 +60,45 @@ class WorkerService:
     def _claim_next_item(self) -> WorkItemRow | None:
         """Claim the oldest pending row so workers avoid processing the same tenant page simultaneously."""
         with Session(self.store.engine) as session:
-            row = session.execute(
-                select(WorkItemRow)
-                .where(WorkItemRow.status == "pending")
-                .order_by(WorkItemRow.tenant_id, WorkItemRow.source_system, WorkItemRow.target_system, WorkItemRow.work_item_id)
-            ).scalars().first()
-            if row is None:
-                return None
-            row.status = "in_progress"
-            session.commit()
-            session.refresh(row)
-            return row
+            while True:
+                row = session.execute(
+                    select(WorkItemRow)
+                    .where(WorkItemRow.status == "pending")
+                    .order_by(
+                        WorkItemRow.tenant_id,
+                        WorkItemRow.source_system,
+                        WorkItemRow.target_system,
+                        WorkItemRow.work_item_id,
+                    )
+                ).scalars().first()
+                if row is None:
+                    return None
+
+                if not self._try_claim_pending_item(session, row):
+                    session.rollback()
+                    continue
+
+                session.commit()
+                claimed = session.get(
+                    WorkItemRow,
+                    (row.tenant_id, row.source_system, row.target_system, row.work_item_id),
+                )
+                return claimed
+
+    def _try_claim_pending_item(self, session: Session, row: WorkItemRow) -> bool:
+        """Atomically flip pending rows to in-progress so concurrent workers cannot both claim one item."""
+        updated = session.execute(
+            update(WorkItemRow)
+            .where(
+                WorkItemRow.tenant_id == row.tenant_id,
+                WorkItemRow.source_system == row.source_system,
+                WorkItemRow.target_system == row.target_system,
+                WorkItemRow.work_item_id == row.work_item_id,
+                WorkItemRow.status == "pending",
+            )
+            .values(status="in_progress")
+        )
+        return updated.rowcount == 1
 
     def _process_item(self, work_item: WorkItemRow) -> None:
         """Process exactly one source page and checkpoint only when every invoice reached a terminal outcome."""
@@ -142,6 +170,7 @@ class WorkerService:
                     work_item.source_system,
                     work_item.target_system,
                     page.next_cursor,
+                    session=session,
                 )
                 row.status = "completed"
             else:
@@ -163,15 +192,22 @@ class WorkerService:
         for attempt in range(1, self.max_attempts + 1):
             try:
                 exported = target.export_invoice(invoice, idempotency_key)
-                self.ledger.mark_exported(entry, target_record_id=exported.target_id)
-                self.store.record_mapping(
-                    tenant_id=entry.tenant_id,
-                    source_system=entry.source_system,
-                    source_id=entry.source_invoice_id,
-                    target_system=entry.target_system,
-                    target_id=exported.target_id,
-                    idempotency_key=exported.idempotency_key,
-                )
+                with Session(self.store.engine) as session:
+                    self.ledger.mark_exported(
+                        entry,
+                        target_record_id=exported.target_id,
+                        session=session,
+                    )
+                    self.store.record_mapping(
+                        tenant_id=entry.tenant_id,
+                        source_system=entry.source_system,
+                        source_id=entry.source_invoice_id,
+                        target_system=entry.target_system,
+                        target_id=exported.target_id,
+                        idempotency_key=exported.idempotency_key,
+                        session=session,
+                    )
+                    session.commit()
                 return True
             except RetryableSyncError as error:
                 if attempt >= self.max_attempts:

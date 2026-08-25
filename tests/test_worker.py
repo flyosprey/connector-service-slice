@@ -54,11 +54,11 @@ def _store(tmp_path):
     return store
 
 
-def _invoice(tenant_id: str, source_id: str) -> Invoice:
+def _invoice(tenant_id: str, source_id: str, *, source_system: str = "source_a") -> Invoice:
     """Build normalized invoice fixtures so worker tests stay focused on orchestration behavior."""
     return Invoice(
         tenant_id=tenant_id,
-        source_system="source_a",
+        source_system=source_system,
         source_id=source_id,
         number=f"INV-{source_id}",
         customer_ref="cust_1",
@@ -199,3 +199,161 @@ def test_worker_enforces_tenant_safe_scope_for_invoice_processing(tmp_path):
         ledger_row = session.get(IdempotencyLedgerRow, ("tenant_a", "source_a", "inv_foreign", "target_a", "v1"))
     assert ledger_row is not None
     assert ledger_row.state == "permanent_failure"
+
+
+def test_worker_enforces_source_system_safe_scope_for_invoice_processing(tmp_path):
+    """Prove worker rejects invoices from the wrong source system so bindings stay source-safe."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_wrong_source", source_system="source_b")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _RecordingTarget()
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert target.calls == 0
+    assert store.get_mapping("tenant_a", "source_a", "inv_wrong_source", "target_a") is None
+    with Session(store.engine) as session:
+        ledger_row = session.get(IdempotencyLedgerRow, ("tenant_a", "source_a", "inv_wrong_source", "target_a", "v1"))
+    assert ledger_row is not None
+    assert ledger_row.state == "permanent_failure"
+    assert ledger_row.reason == "source scope mismatch between work item and source invoice"
+
+
+def test_worker_claim_retries_when_first_pending_row_is_claimed_concurrently(tmp_path, monkeypatch):
+    """Prove worker skips a concurrently-claimed row and claims the next pending item instead."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    with Session(store.engine) as session:
+        session.add(
+            WorkItemRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                work_item_id="w2",
+                status="pending",
+            )
+        )
+        session.commit()
+
+    source = _StaticSource({None: InvoiceBatch(invoices=[], next_cursor=None, has_more=False)})
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": _RecordingTarget()},
+    )
+
+    original_try_claim = worker._try_claim_pending_item
+    first_call = {"value": True}
+
+    def _simulate_race(session, row):
+        if first_call["value"]:
+            first_call["value"] = False
+            with Session(store.engine) as race_session:
+                race_row = race_session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", row.work_item_id))
+                race_row.status = "in_progress"
+                race_session.commit()
+            return False
+        return original_try_claim(session, row)
+
+    monkeypatch.setattr(worker, "_try_claim_pending_item", _simulate_race)
+
+    claimed = worker._claim_next_item()
+
+    assert claimed is not None
+    assert claimed.work_item_id == "w2"
+    with Session(store.engine) as session:
+        first = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1"))
+        second = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w2"))
+    assert first is not None and first.status == "in_progress"
+    assert second is not None and second.status == "in_progress"
+
+
+def test_worker_rolls_back_exported_transition_when_mapping_write_fails(tmp_path, monkeypatch):
+    """Prove ledger does not persist exported state if mapping write fails after target export."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": _RecordingTarget()},
+    )
+
+    def _failing_record_mapping(*args, **kwargs):
+        raise RuntimeError("mapping write failed")
+
+    monkeypatch.setattr(store, "record_mapping", _failing_record_mapping)
+
+    try:
+        worker.process_next()
+        assert False, "process_next should fail when mapping write fails"
+    except RuntimeError as error:
+        assert str(error) == "mapping write failed"
+
+    with Session(store.engine) as session:
+        ledger_row = session.get(IdempotencyLedgerRow, ("tenant_a", "source_a", "inv_1", "target_a", "v1"))
+    assert ledger_row is not None
+    assert ledger_row.state == "claimed"
+    assert store.get_mapping("tenant_a", "source_a", "inv_1", "target_a") is None
+
+
+def test_worker_rolls_back_checkpoint_when_checkpoint_write_fails(tmp_path, monkeypatch):
+    """Prove checkpoint is not persisted when completion path fails before work-item commit."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": _RecordingTarget()},
+    )
+
+    original_save_checkpoint = store.save_checkpoint
+
+    def _failing_save_checkpoint(tenant_id, source_system, target_system, cursor, session=None):
+        original_save_checkpoint(tenant_id, source_system, target_system, cursor, session=session)
+        raise RuntimeError("checkpoint write failed")
+
+    monkeypatch.setattr(store, "save_checkpoint", _failing_save_checkpoint)
+
+    try:
+        worker.process_next()
+        assert False, "process_next should fail when checkpoint write fails"
+    except RuntimeError as error:
+        assert str(error) == "checkpoint write failed"
+
+    assert store.get_checkpoint("tenant_a", "source_a", "target_a") is None
+    with Session(store.engine) as session:
+        work_row = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1"))
+    assert work_row is not None
+    assert work_row.status == "in_progress"

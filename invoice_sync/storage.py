@@ -145,21 +145,38 @@ class SQLiteStateStore:
         """Create the ORM tables up front so the sync layer can assume persistence exists."""
         Base.metadata.create_all(self.engine)
 
-    def save_checkpoint(self, tenant_id: str, source_system: str, target_system: str, cursor: str | None) -> None:
+    def save_checkpoint(
+        self,
+        tenant_id: str,
+        source_system: str,
+        target_system: str,
+        cursor: str | None,
+        session: Session | None = None,
+    ) -> None:
         """Upsert the latest cursor so a failed run can resume from the same point later."""
-        with Session(self.engine) as session:
-            stmt = sqlite_insert(SyncCheckpointRow).values(
-                tenant_id=tenant_id,
-                source_system=source_system,
-                target_system=target_system,
-                cursor=cursor,
-            )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["tenant_id", "source_system", "target_system"],
-                set_={"cursor": stmt.excluded.cursor},
-            )
-            session.execute(stmt)
-            session.commit()
+        if session is None:
+            with Session(self.engine) as own_session:
+                self.save_checkpoint(
+                    tenant_id,
+                    source_system,
+                    target_system,
+                    cursor,
+                    session=own_session,
+                )
+                own_session.commit()
+            return
+
+        stmt = sqlite_insert(SyncCheckpointRow).values(
+            tenant_id=tenant_id,
+            source_system=source_system,
+            target_system=target_system,
+            cursor=cursor,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["tenant_id", "source_system", "target_system"],
+            set_={"cursor": stmt.excluded.cursor},
+        )
+        session.execute(stmt)
 
     def get_checkpoint(self, tenant_id: str, source_system: str, target_system: str) -> str | None:
         """Read the stored cursor for a tenant and connector pair so the sync engine knows where to continue."""
@@ -175,26 +192,39 @@ class SQLiteStateStore:
         target_system: str,
         target_id: str,
         idempotency_key: str,
+        session: Session | None = None,
     ) -> None:
         """Upsert the target mapping so the same source invoice is never exported twice."""
-        with Session(self.engine) as session:
-            stmt = sqlite_insert(InvoiceMappingRow).values(
-                tenant_id=tenant_id,
-                source_system=source_system,
-                source_invoice_id=source_id,
-                target_system=target_system,
-                target_record_id=target_id,
-                idempotency_key=idempotency_key,
-            )
-            stmt = stmt.on_conflict_do_update(
-                index_elements=["tenant_id", "source_system", "source_invoice_id", "target_system"],
-                set_={
-                    "target_record_id": stmt.excluded.target_record_id,
-                    "idempotency_key": stmt.excluded.idempotency_key,
-                },
-            )
-            session.execute(stmt)
-            session.commit()
+        if session is None:
+            with Session(self.engine) as own_session:
+                self.record_mapping(
+                    tenant_id=tenant_id,
+                    source_system=source_system,
+                    source_id=source_id,
+                    target_system=target_system,
+                    target_id=target_id,
+                    idempotency_key=idempotency_key,
+                    session=own_session,
+                )
+                own_session.commit()
+            return
+
+        stmt = sqlite_insert(InvoiceMappingRow).values(
+            tenant_id=tenant_id,
+            source_system=source_system,
+            source_invoice_id=source_id,
+            target_system=target_system,
+            target_record_id=target_id,
+            idempotency_key=idempotency_key,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["tenant_id", "source_system", "source_invoice_id", "target_system"],
+            set_={
+                "target_record_id": stmt.excluded.target_record_id,
+                "idempotency_key": stmt.excluded.idempotency_key,
+            },
+        )
+        session.execute(stmt)
 
     def get_mapping(
         self, tenant_id: str, source_system: str, source_id: str, target_system: str

@@ -91,21 +91,65 @@ class LedgerService:
             self._validate_idempotency_key_match(row, idempotency_key)
             return self._to_entry(row)
 
-    def mark_exported(self, ledger_row: LedgerEntry | IdempotencyLedgerRow, target_record_id: str) -> LedgerEntry:
+    def mark_exported(
+        self,
+        ledger_row: LedgerEntry | IdempotencyLedgerRow,
+        target_record_id: str,
+        session: Session | None = None,
+    ) -> LedgerEntry:
         """Move a claim to exported so replay can short-circuit using the persisted target record id."""
-        return self._set_state(ledger_row, state="exported", target_record_id=target_record_id, reason=None)
+        return self._set_state(
+            ledger_row,
+            state="exported",
+            target_record_id=target_record_id,
+            reason=None,
+            session=session,
+        )
 
-    def mark_retryable(self, ledger_row: LedgerEntry | IdempotencyLedgerRow, reason: str) -> LedgerEntry:
+    def mark_retryable(
+        self,
+        ledger_row: LedgerEntry | IdempotencyLedgerRow,
+        reason: str,
+        session: Session | None = None,
+    ) -> LedgerEntry:
         """Mark a claim as retryable so workers can attempt export again without losing failure context."""
-        return self._set_state(ledger_row, state="retryable", target_record_id=None, reason=reason)
+        return self._set_state(
+            ledger_row,
+            state="retryable",
+            target_record_id=None,
+            reason=reason,
+            session=session,
+        )
 
-    def mark_permanent_failure(self, ledger_row: LedgerEntry | IdempotencyLedgerRow, reason: str) -> LedgerEntry:
+    def mark_permanent_failure(
+        self,
+        ledger_row: LedgerEntry | IdempotencyLedgerRow,
+        reason: str,
+        session: Session | None = None,
+    ) -> LedgerEntry:
         """Mark a claim as permanently failed so orchestration can stop retrying this invoice."""
-        return self._set_state(ledger_row, state="permanent_failure", target_record_id=None, reason=reason)
+        return self._set_state(
+            ledger_row,
+            state="permanent_failure",
+            target_record_id=None,
+            reason=reason,
+            session=session,
+        )
 
-    def mark_verification_needed(self, ledger_row: LedgerEntry | IdempotencyLedgerRow, reason: str) -> LedgerEntry:
+    def mark_verification_needed(
+        self,
+        ledger_row: LedgerEntry | IdempotencyLedgerRow,
+        reason: str,
+        session: Session | None = None,
+    ) -> LedgerEntry:
         """Mark a claim as verification-needed when remote outcome is ambiguous and requires operator review."""
-        return self._set_state(ledger_row, state="verification_needed", target_record_id=None, reason=reason)
+        return self._set_state(
+            ledger_row,
+            state="verification_needed",
+            target_record_id=None,
+            reason=reason,
+            session=session,
+        )
 
     def _set_state(
         self,
@@ -114,6 +158,7 @@ class LedgerService:
         state: str,
         target_record_id: str | None,
         reason: str | None,
+        session: Session | None = None,
     ) -> LedgerEntry:
         """Persist a state transition by composite key so tenant-safe idempotency boundaries remain intact."""
         if state == "exported":
@@ -122,27 +167,38 @@ class LedgerService:
             self._require_non_empty(reason, "reason")
 
         key = self._ledger_key(ledger_row)
-        with Session(self.store.engine) as session:
-            row = session.get(IdempotencyLedgerRow, key)
-            if row is None:
-                raise ValueError("Ledger row does not exist for provided key")
-            if row.state in self._TERMINAL_STATES:
-                if (
-                    row.state == state
-                    and row.target_record_id == target_record_id
-                    and row.reason == reason
-                ):
-                    return self._to_entry(row)
-                raise InvalidLedgerTransitionError(
-                    f"Invalid ledger transition: {row.state} -> {state}"
+        if session is None:
+            with Session(self.store.engine) as own_session:
+                updated = self._set_state(
+                    ledger_row,
+                    state=state,
+                    target_record_id=target_record_id,
+                    reason=reason,
+                    session=own_session,
                 )
-            self._validate_transition(row.state, state)
+                own_session.commit()
+                return updated
 
-            row.state = state
-            row.target_record_id = target_record_id
-            row.reason = reason
-            session.commit()
-            return self._to_entry(row)
+        row = session.get(IdempotencyLedgerRow, key)
+        if row is None:
+            raise ValueError("Ledger row does not exist for provided key")
+        if row.state in self._TERMINAL_STATES:
+            if (
+                row.state == state
+                and row.target_record_id == target_record_id
+                and row.reason == reason
+            ):
+                return self._to_entry(row)
+            raise InvalidLedgerTransitionError(
+                f"Invalid ledger transition: {row.state} -> {state}"
+            )
+        self._validate_transition(row.state, state)
+
+        row.state = state
+        row.target_record_id = target_record_id
+        row.reason = reason
+        session.flush()
+        return self._to_entry(row)
 
     def _validate_idempotency_key_match(self, row: IdempotencyLedgerRow, idempotency_key: str) -> None:
         """Reject semantic-key collisions with different idempotency keys to preserve replay determinism."""
