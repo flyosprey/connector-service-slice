@@ -8,3 +8,7 @@ class RetryableSyncError(SyncError):
 
 class PermanentSyncError(SyncError):
     """Signal a non-retryable failure so the sync engine can stop immediately."""
+
+
+class VerificationNeededSyncError(SyncError):
+    """Signal an ambiguous outcome so operators can verify remote state before replay."""
