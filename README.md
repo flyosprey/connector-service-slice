@@ -26,6 +26,23 @@ Optional:
 SYNC_DB_PATH=./invoice-sync.db uv run python main.py
 ```
 
+## Retry behavior
+
+Connectors should raise `RateLimitSyncError` when an upstream API returns
+HTTP 429.
+
+The retry policy accepts `Retry-After` in either supported format:
+
+- delta-seconds, such as `120`
+- RFC 7231 HTTP-date, such as `Wed, 21 Oct 2015 07:28:00 GMT`
+
+When the server provides a valid future delay, that delay takes precedence
+over local backoff. Missing, invalid, or expired values fall back to the
+existing exponential jittered backoff.
+
+Retry limits still apply. If attempts are exhausted, the invoice remains
+retryable so the failure is visible to operators and telemetry.
+
 ## Production-like run
 
 Run one worker-style sync pass against a persistent SQLite file:
@@ -73,13 +90,16 @@ curl -X POST "http://127.0.0.1:8000/ops/reconcile/window" \
 
 - Pydantic invoice normalization
 - SQLite-backed checkpoint and mapping storage
+- Scheduler-driven work planning and worker execution
 - Connector abstractions plus fixture/fake adapters
 - Tenant-scoped sync with idempotent replay
-- Retryable export failures
+- Ops API trace, replay, and reconciliation flows
+- Retryable export failures with telemetry
 
 ## What is intentionally not covered
 
 - Real external APIs
-- Background workers or queues
-- Production auth/secrets
-- Full reconciliation UI
+- Distributed queue infrastructure or managed worker orchestration
+- Production auth/secrets for the Ops API
+- Full reconciliation UI or dashboard
+- Horizontal scale beyond SQLite's single-writer model
