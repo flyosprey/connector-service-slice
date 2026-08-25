@@ -45,9 +45,9 @@ remain retryable and are persisted/emitted through telemetry. In direct
 `sync_tenant()` calls, the final retryable error is re-raised without ledger
 or metrics persistence.
 
-## Production-like run
+## Direct sync_tenant demo
 
-Run one worker-style sync pass against a persistent SQLite file:
+Run one `sync_tenant()` demo pass against a persistent SQLite file:
 
 ```bash
 SYNC_DB_PATH=./sync-prod-like.db uv run python main.py
@@ -67,13 +67,16 @@ Trace one invoice timeline:
 curl "http://127.0.0.1:8000/ops/trace?tenant_id=tenant_a&source_system=source_a&source_invoice_id=inv_1&target_system=target_a"
 ```
 
-Replay one invoice scope:
+Request a scoped invoice replay and view the current timeline:
 
 ```bash
 curl -X POST "http://127.0.0.1:8000/ops/replay/invoice" \
   -H "content-type: application/json" \
   -d '{"tenant_id":"tenant_a","source_system":"source_a","source_invoice_id":"inv_1","target_system":"target_a","semantic_version":"v1"}'
 ```
+
+This endpoint acknowledges the scoped replay request and returns the current
+timeline; it does not enqueue or execute a replay.
 
 Run reconciliation in a cursor window:
 
