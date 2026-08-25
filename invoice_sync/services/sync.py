@@ -1,10 +1,13 @@
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import math
 import random
 import time
 
 from pydantic import BaseModel, ConfigDict
 
 from ..connectors import SourceConnector, TargetConnector
-from ..domain.errors import RetryableSyncError
+from ..domain.errors import RateLimitSyncError, RetryableSyncError
 from ..repositories.sync_state import SQLiteStateStore
 
 
@@ -72,7 +75,8 @@ def _export_with_retry(target: TargetConnector, invoice, idempotency_key: str):
         except RetryableSyncError as error:
             last_error = error
             if attempt < 3:
-                delay = calculate_retry_delay(
+                delay = retry_delay_for_error(
+                    error,
                     attempt_index=attempt,
                     base_delay_seconds=0.2,
                     jitter_ratio=0.2,
@@ -96,3 +100,66 @@ def calculate_retry_delay(
     backoff = base_delay_seconds * (2 ** (attempt_index - 1))
     jitter_multiplier = 1 + max(0.0, jitter_ratio) * max(0.0, min(1.0, random_value))
     return backoff * jitter_multiplier
+
+
+def parse_retry_after(value: str | None, *, now: datetime | None = None) -> float | None:
+    """Parse a Retry-After header so the retry layer can respect server-directed delays."""
+    if value is None:
+        return None
+
+    text = value.strip()
+    if not text:
+        return None
+
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    else:
+        if math.isfinite(seconds) and seconds >= 0:
+            return seconds
+        return None
+
+    try:
+        retry_at = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    else:
+        retry_at = retry_at.astimezone(timezone.utc)
+
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    else:
+        current = current.astimezone(timezone.utc)
+
+    delay = (retry_at - current).total_seconds()
+    if delay <= 0:
+        return None
+    return delay
+
+
+def retry_delay_for_error(
+    error: RetryableSyncError,
+    *,
+    attempt_index: int,
+    base_delay_seconds: float,
+    jitter_ratio: float,
+    random_value: float,
+    now: datetime | None = None,
+) -> float:
+    """Choose the next retry delay so rate limits can override generic backoff when the server helps."""
+    if isinstance(error, RateLimitSyncError):
+        retry_after = parse_retry_after(error.retry_after, now=now)
+        if retry_after is not None:
+            return retry_after
+
+    return calculate_retry_delay(
+        attempt_index=attempt_index,
+        base_delay_seconds=base_delay_seconds,
+        jitter_ratio=jitter_ratio,
+        random_value=random_value,
+    )
