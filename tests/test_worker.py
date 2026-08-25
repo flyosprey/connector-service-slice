@@ -239,10 +239,19 @@ def test_worker_claim_retries_when_first_pending_row_is_claimed_concurrently(tmp
     _seed_binding_and_item(store, work_item_id="w1")
     with Session(store.engine) as session:
         session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_b",
+                target_system="target_b",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.add(
             WorkItemRow(
                 tenant_id="tenant_a",
-                source_system="source_a",
-                target_system="target_a",
+                source_system="source_b",
+                target_system="target_b",
                 work_item_id="w2",
                 status="pending",
             )
@@ -252,8 +261,8 @@ def test_worker_claim_retries_when_first_pending_row_is_claimed_concurrently(tmp
     source = _StaticSource({None: InvoiceBatch(invoices=[], next_cursor=None, has_more=False)})
     worker = WorkerService(
         store,
-        sources={"source_a": source},
-        targets={"target_a": _RecordingTarget()},
+        sources={"source_a": source, "source_b": source},
+        targets={"target_a": _RecordingTarget(), "target_b": _RecordingTarget()},
     )
 
     original_try_claim = worker._try_claim_pending_item
@@ -277,7 +286,7 @@ def test_worker_claim_retries_when_first_pending_row_is_claimed_concurrently(tmp
     assert claimed.work_item_id == "w2"
     with Session(store.engine) as session:
         first = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1"))
-        second = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w2"))
+        second = session.get(WorkItemRow, ("tenant_a", "source_b", "target_b", "w2"))
     assert first is not None and first.status == "in_progress"
     assert second is not None and second.status == "in_progress"
 

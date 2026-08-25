@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from sqlalchemy import Boolean, ForeignKeyConstraint, String, create_engine
+from sqlalchemy import Boolean, ForeignKeyConstraint, Index, String, create_engine, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -125,6 +125,16 @@ class WorkItemRow(Base):
     """Represent tenant-scoped queued work items for scheduler and worker loops."""
 
     __tablename__ = "work_items"
+    __table_args__ = (
+        Index(
+            "uq_work_items_active_binding",
+            "tenant_id",
+            "source_system",
+            "target_system",
+            unique=True,
+            sqlite_where=text("status IN ('pending', 'in_progress')"),
+        ),
+    )
 
     tenant_id: Mapped[str] = mapped_column(String, primary_key=True)
     source_system: Mapped[str] = mapped_column(String, primary_key=True)

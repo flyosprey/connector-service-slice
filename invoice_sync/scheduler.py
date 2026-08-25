@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from uuid import uuid4
 
 from sqlalchemy import Select, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from .storage import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
@@ -40,18 +41,34 @@ class SchedulerService:
                 ).first()
                 if existing_active is not None:
                     continue
-                session.add(
-                    WorkItemRow(
-                        tenant_id=binding.tenant_id,
-                        source_system=binding.source_system,
-                        target_system=binding.target_system,
-                        work_item_id=uuid4().hex,
-                        status="pending",
-                    )
-                )
+                try:
+                    with session.begin_nested():
+                        session.add(
+                            WorkItemRow(
+                                tenant_id=binding.tenant_id,
+                                source_system=binding.source_system,
+                                target_system=binding.target_system,
+                                work_item_id=uuid4().hex,
+                                status="pending",
+                            )
+                        )
+                        session.flush()
+                except IntegrityError as error:
+                    if self._is_active_dedupe_conflict(error):
+                        continue
+                    raise
                 enqueued += 1
             session.commit()
         return enqueued
+
+    @staticmethod
+    def _is_active_dedupe_conflict(error: IntegrityError) -> bool:
+        """Return true when DB rejected duplicate active work for the same tenant binding."""
+        message = str(error.orig)
+        return "uq_work_items_active_binding" in message or (
+            "UNIQUE constraint failed: work_items.tenant_id, work_items.source_system, work_items.target_system"
+            in message
+        )
 
     def list_pending_items(self) -> list[PendingWorkItem]:
         """Return pending queue entries so tests and operators can verify scheduler output deterministically."""

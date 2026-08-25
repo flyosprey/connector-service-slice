@@ -72,3 +72,18 @@ def test_work_items_keys_are_tenant_scoped():
         "target_system",
         "work_item_id",
     }
+
+
+def test_work_items_have_partial_unique_index_for_active_statuses():
+    """Prove active work item dedupe is enforced by DB-level partial unique index."""
+    table = Base.metadata.tables["work_items"]
+    active_index = next((index for index in table.indexes if index.name == "uq_work_items_active_binding"), None)
+
+    assert active_index is not None
+    assert active_index.unique is True
+    assert [column.name for column in active_index.columns] == [
+        "tenant_id",
+        "source_system",
+        "target_system",
+    ]
+    assert active_index.dialect_options["sqlite"]["where"] is not None

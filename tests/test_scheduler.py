@@ -1,3 +1,5 @@
+from sqlalchemy import event
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from invoice_sync.scheduler import SchedulerService
@@ -128,4 +130,84 @@ def test_scheduler_does_not_enqueue_duplicate_pending_or_in_progress_items(tmp_p
     assert {(item.source_system, item.target_system, item.status) for item in pending_items} == {
         ("source_a", "target_a", "pending"),
         ("source_c", "target_c", "pending"),
+    }
+
+
+def test_work_items_db_guard_blocks_duplicate_active_binding_rows(tmp_path):
+    """Prove DB prevents multiple active work rows for the same binding regardless of app checks."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add_all(
+            [
+                WorkItemRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    target_system="target_a",
+                    work_item_id="w1",
+                    status="pending",
+                ),
+                WorkItemRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    target_system="target_a",
+                    work_item_id="w2",
+                    status="in_progress",
+                ),
+            ]
+        )
+
+        try:
+            session.commit()
+            assert False, "commit should fail on duplicate active work items"
+        except IntegrityError:
+            pass
+
+
+def test_scheduler_ignores_db_uniqueness_conflict_when_race_inserts_same_binding(tmp_path):
+    """Prove scheduler gracefully ignores duplicate enqueue races enforced by DB-level uniqueness."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.commit()
+
+    scheduler = SchedulerService(store)
+    raced = {"done": False}
+
+    def _race_insert_pending(session, flush_context, instances):
+        if raced["done"]:
+            return
+        for row in session.new:
+            if isinstance(row, WorkItemRow):
+                raced["done"] = True
+                with Session(store.engine) as race_session:
+                    race_session.add(
+                        WorkItemRow(
+                            tenant_id=row.tenant_id,
+                            source_system=row.source_system,
+                            target_system=row.target_system,
+                            work_item_id="race_work_item",
+                            status="pending",
+                        )
+                    )
+                    race_session.commit()
+                return
+
+    event.listen(Session, "before_flush", _race_insert_pending)
+    try:
+        enqueued = scheduler.plan_once()
+    finally:
+        event.remove(Session, "before_flush", _race_insert_pending)
+
+    assert enqueued == 0
+    assert {(item.tenant_id, item.source_system, item.target_system, item.work_item_id) for item in scheduler.list_pending_items()} == {
+        ("tenant_a", "source_a", "target_a", "race_work_item")
     }
