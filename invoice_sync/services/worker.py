@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from ..connectors import SourceConnector, TargetConnector
 from ..domain.errors import PermanentSyncError, RetryableSyncError, VerificationNeededSyncError
 from .ledger import LedgerEntry, LedgerService
-from .sync import calculate_retry_delay
+from .sync import retry_delay_for_error
 from .telemetry import MetricsSink
 from ..repositories.sync_state import SQLiteStateStore, WorkItemRow
 
@@ -222,7 +222,8 @@ class WorkerService:
                     self.ledger.mark_retryable(entry, reason=str(error))
                     self._emit_transition(entry, transition="retryable", reason=str(error), attempt=attempt)
                     return False
-                delay = calculate_retry_delay(
+                delay = retry_delay_for_error(
+                    error,
                     attempt_index=attempt,
                     base_delay_seconds=self.base_backoff_seconds,
                     jitter_ratio=self.jitter_ratio,
