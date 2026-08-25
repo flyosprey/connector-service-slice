@@ -42,8 +42,8 @@
 
 - Add more source and target connectors.
 - Move local state to a managed database.
-- Add metrics, structured logs, and alerts.
-- Add operator tools for replay and reconciliation.
+- Harden and export the existing in-memory metrics and structured logs, plus alerts.
+- Implement actual replay execution beyond the current acknowledge-and-return-timeline endpoint, while retaining reconciliation improvements if appropriate.
 - Support more source cursor shapes and async target responses.
 
 ## Alerting and SLO notes
