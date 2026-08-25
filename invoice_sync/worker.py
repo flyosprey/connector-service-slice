@@ -125,12 +125,14 @@ class WorkerService:
                     self.semantic_version,
                     idempotency_key=self._idempotency_key(work_item.tenant_id, work_item.source_system, invoice.source_id),
                 )
-                self._emit_transition(entry, transition="claimed")
+                if entry.state == "claimed":
+                    self._emit_transition(entry, transition="claimed")
+                reason = "tenant scope mismatch between work item and source invoice"
                 self.ledger.mark_permanent_failure(
                     entry,
-                    reason="tenant scope mismatch between work item and source invoice",
+                    reason=reason,
                 )
-                self._emit_transition(entry, transition="final_failed")
+                self._emit_transition(entry, transition="final_failed", reason=reason)
                 continue
 
             if invoice.source_system != work_item.source_system:
@@ -142,12 +144,14 @@ class WorkerService:
                     self.semantic_version,
                     idempotency_key=self._idempotency_key(work_item.tenant_id, work_item.source_system, invoice.source_id),
                 )
-                self._emit_transition(entry, transition="claimed")
+                if entry.state == "claimed":
+                    self._emit_transition(entry, transition="claimed")
+                reason = "source scope mismatch between work item and source invoice"
                 self.ledger.mark_permanent_failure(
                     entry,
-                    reason="source scope mismatch between work item and source invoice",
+                    reason=reason,
                 )
-                self._emit_transition(entry, transition="final_failed")
+                self._emit_transition(entry, transition="final_failed", reason=reason)
                 continue
 
             idempotency_key = self._idempotency_key(work_item.tenant_id, work_item.source_system, invoice.source_id)
@@ -225,7 +229,7 @@ class WorkerService:
             except RetryableSyncError as error:
                 if attempt >= self.max_attempts:
                     self.ledger.mark_retryable(entry, reason=str(error))
-                    self._emit_transition(entry, transition="retryable")
+                    self._emit_transition(entry, transition="retryable", reason=str(error), attempt=attempt)
                     return False
                 delay = calculate_retry_delay(
                     attempt_index=attempt,
@@ -236,32 +240,44 @@ class WorkerService:
                 self.sleep_fn(delay)
             except PermanentSyncError as error:
                 self.ledger.mark_permanent_failure(entry, reason=str(error))
-                self._emit_transition(entry, transition="final_failed")
+                self._emit_transition(entry, transition="final_failed", reason=str(error), attempt=attempt)
                 return True
             except VerificationNeededSyncError as error:
                 self.ledger.mark_verification_needed(entry, reason=str(error))
-                self._emit_transition(entry, transition="verification_needed")
+                self._emit_transition(entry, transition="verification_needed", reason=str(error), attempt=attempt)
                 return False
 
         self.ledger.mark_retryable(entry, reason="retry attempts exhausted")
-        self._emit_transition(entry, transition="retryable")
+        self._emit_transition(entry, transition="retryable", reason="retry attempts exhausted", attempt=self.max_attempts)
         return False
 
     def _idempotency_key(self, tenant_id: str, source_system: str, source_id: str) -> str:
         """Build deterministic keys so retries and replay cannot create duplicate target exports."""
         return f"{tenant_id}:{source_system}:{source_id}:{self.semantic_version}"
 
-    def _emit_transition(self, entry: LedgerEntry, transition: str) -> None:
+    def _emit_transition(
+        self,
+        entry: LedgerEntry,
+        transition: str,
+        *,
+        reason: str | None = None,
+        attempt: int | None = None,
+    ) -> None:
         """Emit transition metrics and structured logs so reliability behavior is externally observable."""
         self.metrics.incr(f"sync_transition_{transition}_total")
+        extra = {
+            "tenant_id": entry.tenant_id,
+            "source_system": entry.source_system,
+            "source_invoice_id": entry.source_invoice_id,
+            "target_system": entry.target_system,
+            "semantic_version": entry.semantic_version,
+            "transition": transition,
+        }
+        if reason is not None:
+            extra["reason"] = reason
+        if attempt is not None:
+            extra["attempt"] = attempt
         self.logger.info(
             "sync_transition",
-            extra={
-                "tenant_id": entry.tenant_id,
-                "source_system": entry.source_system,
-                "source_invoice_id": entry.source_invoice_id,
-                "target_system": entry.target_system,
-                "semantic_version": entry.semantic_version,
-                "transition": transition,
-            },
+            extra=extra,
         )

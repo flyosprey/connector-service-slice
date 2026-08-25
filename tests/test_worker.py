@@ -440,3 +440,48 @@ def test_worker_emits_transition_metrics_for_operational_states(tmp_path, caplog
         "verification_needed",
         "final_failed",
     }
+
+
+def test_worker_does_not_overcount_claimed_transition_for_mismatch_replays(tmp_path):
+    """Prove mismatch paths only emit claimed telemetry when a claim is newly created."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store)
+    with Session(store.engine) as session:
+        session.add(
+            IdempotencyLedgerRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                source_invoice_id="inv_foreign_existing",
+                target_system="target_a",
+                semantic_version="v1",
+                state="permanent_failure",
+                idempotency_key="tenant_a:source_a:inv_foreign_existing:v1",
+                target_record_id=None,
+                reason="tenant scope mismatch between work item and source invoice",
+            )
+        )
+        session.commit()
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[
+                    _invoice("tenant_b", "inv_foreign_existing"),
+                    _invoice("tenant_b", "inv_foreign_new"),
+                ],
+                next_cursor="2",
+                has_more=False,
+            )
+        }
+    )
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": _RecordingTarget()},
+        metrics=MetricsSink(),
+    )
+
+    processed = worker.process_next()
+
+    assert processed is True
+    assert worker.metrics.counter("sync_transition_claimed_total") == 1
+    assert worker.metrics.counter("sync_transition_final_failed_total") == 2
