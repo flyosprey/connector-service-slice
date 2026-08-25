@@ -75,6 +75,11 @@ def test_parse_retry_after_http_date():
     assert parse_retry_after("Thu, 01 Jan 2026 12:00:05 GMT", now=now) == 5.0
 
 
+def test_parse_retry_after_missing_value_returns_none():
+    """Prove missing Retry-After headers are ignored because the sync loop must fall back safely."""
+    assert parse_retry_after(None) is None
+
+
 @pytest.mark.parametrize("value", ["", "abc", "-1", "Wed, 01 Jan 2020 00:00:00 GMT"])
 def test_parse_retry_after_invalid_or_expired_values_return_none(value):
     """Prove malformed and stale Retry-After values are ignored because the sync loop must fall back safely."""
