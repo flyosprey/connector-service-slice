@@ -1,5 +1,3 @@
-from dataclasses import dataclass
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -17,11 +15,12 @@ from invoice_sync.storage import (
 from invoice_sync.worker import WorkerService
 
 
-@dataclass
 class _StaticSource:
     """Provide fixed pages keyed by cursor so worker tests can exercise deterministic pagination."""
 
-    pages: dict[str | None, InvoiceBatch]
+    def __init__(self, pages: dict[str | None, InvoiceBatch]):
+        """Store fixed cursor pages so tests can drive predictable source behavior."""
+        self.pages = pages
 
     def fetch_invoices(self, cursor: str | None = None) -> InvoiceBatch:
         """Return the page for the cursor so tests can control terminal and non-terminal outcomes."""

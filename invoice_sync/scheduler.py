@@ -1,6 +1,6 @@
-from dataclasses import dataclass
 from uuid import uuid4
 
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -8,9 +8,10 @@ from sqlalchemy.orm import Session
 from .storage import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
 
 
-@dataclass(frozen=True)
-class PendingWorkItem:
+class PendingWorkItem(BaseModel):
     """Represent queued work snapshots so callers can inspect scheduling outcomes without ORM coupling."""
+
+    model_config = ConfigDict(frozen=True)
 
     tenant_id: str
     source_system: str

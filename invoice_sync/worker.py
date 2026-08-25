@@ -1,7 +1,6 @@
 import logging
 import random
 import time
-from dataclasses import dataclass
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -12,14 +11,6 @@ from .ledger import LedgerEntry, LedgerService
 from .sync import calculate_retry_delay
 from .telemetry import MetricsSink
 from .storage import SQLiteStateStore, WorkItemRow
-
-
-@dataclass(frozen=True)
-class WorkerPageResult:
-    """Describe one processed work page so orchestration can reason about completion and checkpoint safety."""
-
-    terminalized: bool
-    next_cursor: str | None
 
 
 class WorkerService:

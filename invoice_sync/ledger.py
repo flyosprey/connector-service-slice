@@ -1,5 +1,4 @@
-from dataclasses import dataclass
-
+from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -11,9 +10,10 @@ from .errors import (
 from .storage import IdempotencyLedgerRow, SQLiteStateStore
 
 
-@dataclass(frozen=True)
-class LedgerEntry:
+class LedgerEntry(BaseModel):
     """Represent a ledger record snapshot so callers can transition states without session coupling."""
+
+    model_config = ConfigDict(frozen=True)
 
     tenant_id: str
     source_system: str
