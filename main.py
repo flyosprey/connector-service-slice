@@ -4,8 +4,8 @@ import os
 from typing import TYPE_CHECKING
 
 from invoice_sync import FakeTargetConnector, FixtureSourceConnector, Invoice
-from invoice_sync.storage import SQLiteStateStore
-from invoice_sync.sync import sync_tenant
+from invoice_sync.repositories.sync_state import SQLiteStateStore
+from invoice_sync.services.sync import sync_tenant
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -58,7 +58,7 @@ def main() -> int:
 
 def create_api_app() -> "FastAPI":
     """Build the Ops API app using the configured SQLite store so it can run in production-like mode."""
-    from invoice_sync.ops_api import create_app as create_ops_app
+    from invoice_sync.services.ops_api import create_app as create_ops_app
 
     db_path = Path(os.environ.get("SYNC_DB_PATH", "sync.db"))
     store = SQLiteStateStore(db_path)

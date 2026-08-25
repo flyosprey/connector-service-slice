@@ -2,8 +2,8 @@ from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from invoice_sync.scheduler import SchedulerService
-from invoice_sync.storage import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
+from invoice_sync.services.scheduler import SchedulerService
+from invoice_sync.repositories.sync_state import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
 
 
 def _store(tmp_path):

@@ -3,9 +3,9 @@ import time
 
 from pydantic import BaseModel, ConfigDict
 
-from .connectors import SourceConnector, TargetConnector
-from .errors import RetryableSyncError
-from .storage import SQLiteStateStore
+from ..connectors import SourceConnector, TargetConnector
+from ..domain.errors import RetryableSyncError
+from ..repositories.sync_state import SQLiteStateStore
 
 
 class SyncResult(BaseModel):

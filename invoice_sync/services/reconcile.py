@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from .storage import (
+from ..repositories.sync_state import (
     IdempotencyLedgerRow,
     InvoiceMappingRow,
     ReconciliationDriftRow,

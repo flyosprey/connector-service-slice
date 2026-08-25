@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from .reconcile import reconcile_window as run_reconcile_window
 from .reconcile import semantic_version_sort_key
-from .storage import (
+from ..repositories.sync_state import (
     IdempotencyLedgerRow,
     InvoiceMappingRow,
     ReconciliationDriftRow,

@@ -2,12 +2,12 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .errors import (
+from ..domain.errors import (
     IdempotencyKeyMismatchError,
     InvalidLedgerTransitionError,
     LedgerValidationError,
 )
-from .storage import IdempotencyLedgerRow, SQLiteStateStore
+from ..repositories.sync_state import IdempotencyLedgerRow, SQLiteStateStore
 
 
 class LedgerEntry(BaseModel):

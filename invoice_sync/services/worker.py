@@ -5,12 +5,12 @@ import time
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from .connectors import SourceConnector, TargetConnector
-from .errors import PermanentSyncError, RetryableSyncError, VerificationNeededSyncError
+from ..connectors import SourceConnector, TargetConnector
+from ..domain.errors import PermanentSyncError, RetryableSyncError, VerificationNeededSyncError
 from .ledger import LedgerEntry, LedgerService
 from .sync import calculate_retry_delay
 from .telemetry import MetricsSink
-from .storage import SQLiteStateStore, WorkItemRow
+from ..repositories.sync_state import SQLiteStateStore, WorkItemRow
 
 
 class WorkerService:

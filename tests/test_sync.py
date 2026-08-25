@@ -1,8 +1,8 @@
 from invoice_sync.connectors import FakeTargetConnector, FixtureSourceConnector
 from invoice_sync.domain import Invoice
-from invoice_sync.errors import RetryableSyncError
-from invoice_sync.storage import SQLiteStateStore
-from invoice_sync.sync import sync_tenant
+from invoice_sync.domain.errors import RetryableSyncError
+from invoice_sync.repositories.sync_state import SQLiteStateStore
+from invoice_sync.services.sync import sync_tenant
 
 
 def _invoice(source_id: str) -> Invoice:

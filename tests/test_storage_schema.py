@@ -1,4 +1,4 @@
-from invoice_sync.storage import Base
+from invoice_sync.repositories.sync_state import Base
 
 
 def test_reliability_tables_exist():

@@ -1,12 +1,12 @@
 import pytest
 
-from invoice_sync.errors import (
+from invoice_sync.domain.errors import (
     IdempotencyKeyMismatchError,
     InvalidLedgerTransitionError,
     LedgerValidationError,
 )
-from invoice_sync.ledger import LedgerService
-from invoice_sync.storage import SQLiteStateStore
+from invoice_sync.services.ledger import LedgerService
+from invoice_sync.repositories.sync_state import SQLiteStateStore
 
 
 def _store(tmp_path):

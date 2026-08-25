@@ -1,4 +1,4 @@
-from invoice_sync.storage import SQLiteStateStore
+from invoice_sync.repositories.sync_state import SQLiteStateStore
 
 
 def test_store_persists_checkpoint_and_mapping(tmp_path):

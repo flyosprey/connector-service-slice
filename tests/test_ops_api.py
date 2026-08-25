@@ -1,8 +1,8 @@
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from invoice_sync.ops_api import create_app
-from invoice_sync.storage import (
+from invoice_sync.services.ops_api import create_app
+from invoice_sync.repositories.sync_state import (
     IdempotencyLedgerRow,
     InvoiceMappingRow,
     ReconciliationDriftRow,

@@ -5,7 +5,7 @@ from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from .storage import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
+from ..repositories.sync_state import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
 
 
 class PendingWorkItem(BaseModel):

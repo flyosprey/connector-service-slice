@@ -3,16 +3,16 @@ from sqlalchemy.orm import Session
 
 from invoice_sync.connectors import InvoiceBatch
 from invoice_sync.domain import Invoice
-from invoice_sync.errors import RetryableSyncError, VerificationNeededSyncError
-from invoice_sync.telemetry import MetricsSink
-from invoice_sync.storage import (
+from invoice_sync.domain.errors import RetryableSyncError, VerificationNeededSyncError
+from invoice_sync.services.telemetry import MetricsSink
+from invoice_sync.repositories.sync_state import (
     IdempotencyLedgerRow,
     IntegrationBindingRow,
     SQLiteStateStore,
     TenantRow,
     WorkItemRow,
 )
-from invoice_sync.worker import WorkerService
+from invoice_sync.services.worker import WorkerService
 
 
 class _StaticSource:
