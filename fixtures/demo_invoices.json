@@ -1,0 +1,22 @@
+[
+    {
+        "tenant_id": "tenant_a",
+        "source_system": "source_a",
+        "source_id": "inv_1",
+        "number": "INV-1",
+        "customer_ref": "cust_1",
+        "currency": "EUR",
+        "status": "open",
+        "total_amount": "120"
+    },
+    {
+        "tenant_id": "tenant_a",
+        "source_system": "source_a",
+        "source_id": "inv_2",
+        "number": "INV-2",
+        "customer_ref": "cust_2",
+        "currency": "EUR",
+        "status": "open",
+        "total_amount": "60"
+    }
+]
