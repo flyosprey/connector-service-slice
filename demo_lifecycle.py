@@ -1,13 +1,18 @@
 import os
+from collections import Counter
 from pathlib import Path
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from invoice_sync import FakeTargetConnector, FixtureSourceConnector, Invoice, load_fixture_invoices
 from invoice_sync.errors import PermanentSyncError, RetryableSyncError
 from invoice_sync.repositories.sync_state import (
+    IdempotencyLedgerRow,
     IntegrationBindingRow,
     SQLiteStateStore,
+    SyncAttemptRow,
+    SyncRunRow,
     TenantRow,
 )
 from invoice_sync.services.ops_api import load_invoice_events
@@ -47,6 +52,33 @@ def _seed_tenant(store: SQLiteStateStore) -> None:
         session.commit()
 
 
+def _run_summary(store: SQLiteStateStore, run_id: str) -> str:
+    """Describe one sync run's status and attempt outcome counts so output reflects real instrumentation."""
+    with Session(store.engine) as session:
+        run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", run_id))
+        attempt_statuses = session.execute(
+            select(SyncAttemptRow.status).where(
+                SyncAttemptRow.tenant_id == "tenant_a",
+                SyncAttemptRow.source_system == "source_a",
+                SyncAttemptRow.target_system == "target_a",
+                SyncAttemptRow.run_id == run_id,
+            )
+        ).scalars().all()
+    status = run.status if run is not None else "unknown"
+    counts = dict(Counter(attempt_statuses))
+    return f"sync_runs=1 (status={status}); sync_attempts={len(attempt_statuses)} {counts}"
+
+
+def _ledger_state(store: SQLiteStateStore, source_invoice_id: str) -> str:
+    """Read one invoice's ledger state so the demo can report inv_3's permanent-failure outcome."""
+    with Session(store.engine) as session:
+        row = session.get(
+            IdempotencyLedgerRow,
+            ("tenant_a", "source_a", source_invoice_id, "target_a", "v1"),
+        )
+    return row.state if row is not None else "unknown"
+
+
 def run_demo(db_path: Path) -> str:
     """Run and describe the complete invoice lifecycle using durable local state."""
     output: list[str] = []
@@ -68,6 +100,7 @@ def run_demo(db_path: Path) -> str:
     output.append("Invoice lifecycle demonstration")
 
     scheduled = scheduler.plan_once()
+    run_id_1 = scheduler.list_pending_items()[0].work_item_id
     output.append(f"1. schedule: enqueued {scheduled} work item")
 
     worker.process_next()
@@ -75,16 +108,26 @@ def run_demo(db_path: Path) -> str:
     output.append(
         "2. worker processing: exported 2 invoices; "
         f"retryable failure recovered after {target.attempts} target attempts; "
-        f"checkpoint={checkpoint}"
+        f"checkpoint={checkpoint}; {_run_summary(store, run_id_1)}"
     )
 
     store.save_checkpoint("tenant_a", "source_a", "target_a", None)
     replay_scheduled = scheduler.plan_once()
+    run_id_2 = scheduler.list_pending_items()[0].work_item_id
     worker.process_next()
     output.append(
         "3. replay: "
         f"enqueued {replay_scheduled} work item; target exports unchanged at "
-        f"{len(target._exports)} (idempotent)"
+        f"{len(target._exports)} (idempotent); {_run_summary(store, run_id_2)}"
+    )
+
+    page2_scheduled = scheduler.plan_once()
+    run_id_3 = scheduler.list_pending_items()[0].work_item_id
+    worker.process_next()
+    output.append(
+        "4. second page: "
+        f"enqueued {page2_scheduled} work item; inv_3 ledger_state={_ledger_state(store, 'inv_3')}; "
+        f"{_run_summary(store, run_id_3)}"
     )
 
     events = load_invoice_events(
@@ -95,7 +138,7 @@ def run_demo(db_path: Path) -> str:
         target_system="target_a",
     )
     states = [event["state"] for event in events if event["event_type"] == "ledger"]
-    output.append(f"4. trace: inv_1 events={len(events)}; ledger_states={states}")
+    output.append(f"5. trace: inv_1 events={len(events)}; ledger_states={states}")
 
     drifts = reconcile_window(
         store,
@@ -103,10 +146,10 @@ def run_demo(db_path: Path) -> str:
         source_system="source_a",
         target_system="target_a",
         start_cursor="inv_1",
-        end_cursor="inv_2",
+        end_cursor="inv_3",
     )
     output.append(
-        "5. reconciliation: "
+        "6. reconciliation: "
         + ("in_sync" if not drifts else f"drifts={drifts}")
     )
 
