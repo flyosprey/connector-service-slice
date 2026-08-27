@@ -44,14 +44,23 @@ class SchedulerService:
                     continue
                 try:
                     with session.begin_nested():
+                        work_item_id = uuid4().hex
                         session.add(
                             WorkItemRow(
                                 tenant_id=binding.tenant_id,
                                 source_system=binding.source_system,
                                 target_system=binding.target_system,
-                                work_item_id=uuid4().hex,
+                                work_item_id=work_item_id,
                                 status="pending",
                             )
+                        )
+                        self.store.create_run(
+                            binding.tenant_id,
+                            binding.source_system,
+                            binding.target_system,
+                            work_item_id,
+                            status="pending",
+                            session=session,
                         )
                         session.flush()
                 except IntegrityError as error:

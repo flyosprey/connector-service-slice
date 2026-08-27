@@ -3,7 +3,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from invoice_sync.services.scheduler import SchedulerService
-from invoice_sync.repositories.sync_state import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
+from invoice_sync.repositories.sync_state import (
+    IntegrationBindingRow,
+    SQLiteStateStore,
+    SyncRunRow,
+    TenantRow,
+    WorkItemRow,
+)
 
 
 def _store(tmp_path):
@@ -57,6 +63,37 @@ def test_scheduler_enqueues_work_per_active_binding(tmp_path):
     assert items[0].source_system == "source_a"
     assert items[0].target_system == "target_a"
     assert items[0].status == "pending"
+
+
+
+def test_scheduler_creates_a_sync_run_row_per_enqueued_work_item(tmp_path):
+    """Prove plan_once() creates a matching sync_runs row so runs are observable from creation."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.commit()
+
+    scheduler = SchedulerService(store)
+    scheduler.plan_once()
+    items = scheduler.list_pending_items()
+
+    assert len(items) == 1
+    with Session(store.engine) as session:
+        run = session.get(
+            SyncRunRow,
+            ("tenant_a", "source_a", "target_a", items[0].work_item_id),
+        )
+    assert run is not None
+    assert run.status == "pending"
 
 
 def test_scheduler_does_not_enqueue_duplicate_pending_or_in_progress_items(tmp_path):
