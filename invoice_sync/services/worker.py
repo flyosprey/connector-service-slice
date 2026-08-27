@@ -6,7 +6,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..connectors import SourceConnector, TargetConnector
-from ..domain.errors import PermanentSyncError, RetryableSyncError, VerificationNeededSyncError
+from ..errors import PermanentSyncError, RetryableSyncError, VerificationNeededSyncError
 from .ledger import LedgerEntry, LedgerService
 from .sync import retry_delay_for_error
 from .telemetry import MetricsSink
@@ -101,6 +101,15 @@ class WorkerService:
         """Process exactly one source page and checkpoint only when every invoice reached a terminal outcome."""
         source = self.sources[work_item.source_system]
         target = self.targets[work_item.target_system]
+        run_id = work_item.work_item_id
+
+        self.store.update_run_status(
+            work_item.tenant_id,
+            work_item.source_system,
+            work_item.target_system,
+            run_id,
+            "in_progress",
+        )
 
         cursor = self.store.get_checkpoint(work_item.tenant_id, work_item.source_system, work_item.target_system)
         page = source.fetch_invoices(cursor)
@@ -117,13 +126,13 @@ class WorkerService:
                     idempotency_key=self._idempotency_key(work_item.tenant_id, work_item.source_system, invoice.source_id),
                 )
                 if entry.state == "claimed":
-                    self._emit_transition(entry, transition="claimed")
+                    self._emit_transition(entry, transition="claimed", run_id=run_id)
                 reason = "tenant scope mismatch between work item and source invoice"
                 self.ledger.mark_permanent_failure(
                     entry,
                     reason=reason,
                 )
-                self._emit_transition(entry, transition="final_failed", reason=reason)
+                self._emit_transition(entry, transition="final_failed", reason=reason, run_id=run_id)
                 continue
 
             if invoice.source_system != work_item.source_system:
@@ -136,13 +145,13 @@ class WorkerService:
                     idempotency_key=self._idempotency_key(work_item.tenant_id, work_item.source_system, invoice.source_id),
                 )
                 if entry.state == "claimed":
-                    self._emit_transition(entry, transition="claimed")
+                    self._emit_transition(entry, transition="claimed", run_id=run_id)
                 reason = "source scope mismatch between work item and source invoice"
                 self.ledger.mark_permanent_failure(
                     entry,
                     reason=reason,
                 )
-                self._emit_transition(entry, transition="final_failed", reason=reason)
+                self._emit_transition(entry, transition="final_failed", reason=reason, run_id=run_id)
                 continue
 
             idempotency_key = self._idempotency_key(work_item.tenant_id, work_item.source_system, invoice.source_id)
@@ -155,12 +164,13 @@ class WorkerService:
                 idempotency_key=idempotency_key,
             )
             if entry.state == "claimed":
-                self._emit_transition(entry, transition="claimed")
+                self._emit_transition(entry, transition="claimed", run_id=run_id)
             is_terminal = self._process_invoice(
                 entry=entry,
                 invoice=invoice,
                 target=target,
                 idempotency_key=idempotency_key,
+                run_id=run_id,
             )
             terminalized = terminalized and is_terminal
 
@@ -180,6 +190,14 @@ class WorkerService:
                     session=session,
                 )
                 row.status = "completed"
+                self.store.update_run_status(
+                    work_item.tenant_id,
+                    work_item.source_system,
+                    work_item.target_system,
+                    run_id,
+                    "completed",
+                    session=session,
+                )
             else:
                 row.status = "pending"
             session.commit()
@@ -191,6 +209,7 @@ class WorkerService:
         invoice,
         target: TargetConnector,
         idempotency_key: str,
+        run_id: str,
     ) -> bool:
         """Apply ledger transitions around export attempts so replay and retries remain deterministic."""
         if entry.state in {"exported", "permanent_failure"}:
@@ -215,12 +234,12 @@ class WorkerService:
                         session=session,
                     )
                     session.commit()
-                self._emit_transition(entry, transition="exported")
+                self._emit_transition(entry, transition="exported", run_id=run_id)
                 return True
             except RetryableSyncError as error:
                 if attempt >= self.max_attempts:
                     self.ledger.mark_retryable(entry, reason=str(error))
-                    self._emit_transition(entry, transition="retryable", reason=str(error), attempt=attempt)
+                    self._emit_transition(entry, transition="retryable", reason=str(error), attempt=attempt, run_id=run_id)
                     return False
                 delay = retry_delay_for_error(
                     error,
@@ -232,15 +251,15 @@ class WorkerService:
                 self.sleep_fn(delay)
             except PermanentSyncError as error:
                 self.ledger.mark_permanent_failure(entry, reason=str(error))
-                self._emit_transition(entry, transition="final_failed", reason=str(error), attempt=attempt)
+                self._emit_transition(entry, transition="final_failed", reason=str(error), attempt=attempt, run_id=run_id)
                 return True
             except VerificationNeededSyncError as error:
                 self.ledger.mark_verification_needed(entry, reason=str(error))
-                self._emit_transition(entry, transition="verification_needed", reason=str(error), attempt=attempt)
+                self._emit_transition(entry, transition="verification_needed", reason=str(error), attempt=attempt, run_id=run_id)
                 return False
 
         self.ledger.mark_retryable(entry, reason="retry attempts exhausted")
-        self._emit_transition(entry, transition="retryable", reason="retry attempts exhausted", attempt=self.max_attempts)
+        self._emit_transition(entry, transition="retryable", reason="retry attempts exhausted", attempt=self.max_attempts, run_id=run_id)
         return False
 
     def _idempotency_key(self, tenant_id: str, source_system: str, source_id: str) -> str:
@@ -254,8 +273,9 @@ class WorkerService:
         *,
         reason: str | None = None,
         attempt: int | None = None,
+        run_id: str,
     ) -> None:
-        """Emit transition metrics and structured logs so reliability behavior is externally observable."""
+        """Emit transition metrics/logs and persist a sync_attempts row so reliability behavior is externally observable."""
         self.metrics.incr(f"sync_transition_{transition}_total")
         extra = {
             "tenant_id": entry.tenant_id,
@@ -272,4 +292,11 @@ class WorkerService:
         self.logger.info(
             "sync_transition",
             extra=extra,
+        )
+        self.store.record_attempt(
+            entry.tenant_id,
+            entry.source_system,
+            entry.target_system,
+            run_id,
+            transition,
         )

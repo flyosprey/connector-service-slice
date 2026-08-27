@@ -2,13 +2,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from invoice_sync.connectors import InvoiceBatch
-from invoice_sync.domain import Invoice
-from invoice_sync.domain.errors import RateLimitSyncError, RetryableSyncError, VerificationNeededSyncError
+from invoice_sync.models import Invoice
+from invoice_sync.errors import PermanentSyncError, RateLimitSyncError, RetryableSyncError, VerificationNeededSyncError
 from invoice_sync.services.telemetry import MetricsSink
 from invoice_sync.repositories.sync_state import (
     IdempotencyLedgerRow,
     IntegrationBindingRow,
     SQLiteStateStore,
+    SyncAttemptRow,
+    SyncRunRow,
     TenantRow,
     WorkItemRow,
 )
@@ -81,6 +83,13 @@ class _ScenarioTarget:
         if outcome == "permanent_failure":
             raise RuntimeError("unsupported outcome")
         return type("Exported", (), {"target_id": f"target_{invoice.source_id}", "idempotency_key": idempotency_key})()
+
+
+class _PermanentFailureTarget:
+    """Always raise a permanent failure so worker tests can verify non-retryable outcomes deterministically."""
+
+    def export_invoice(self, invoice, idempotency_key):
+        raise PermanentSyncError("simulated permanent rejection")
 
 
 
@@ -575,3 +584,113 @@ def test_worker_does_not_overcount_claimed_transition_for_mismatch_replays(tmp_p
     assert processed is True
     assert worker.metrics.counter("sync_transition_claimed_total") == 1
     assert worker.metrics.counter("sync_transition_final_failed_total") == 2
+
+
+def test_worker_marks_run_completed_and_records_claimed_and_exported_attempts(tmp_path):
+    """Prove a fully successful page marks its run completed and logs one claimed+exported attempt per invoice."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1"), _invoice("tenant_a", "inv_2")],
+                next_cursor="2",
+                has_more=False,
+            )
+        }
+    )
+    target = _RecordingTarget()
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+    )
+
+    worker.process_next()
+
+    with Session(store.engine) as session:
+        run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", "w1"))
+        attempt_statuses = session.execute(
+            select(SyncAttemptRow.status).where(
+                SyncAttemptRow.tenant_id == "tenant_a",
+                SyncAttemptRow.source_system == "source_a",
+                SyncAttemptRow.target_system == "target_a",
+                SyncAttemptRow.run_id == "w1",
+            )
+        ).scalars().all()
+
+    assert run is not None
+    assert run.status == "completed"
+    assert sorted(attempt_statuses) == ["claimed", "claimed", "exported", "exported"]
+
+
+def test_worker_records_final_failed_attempt_for_permanent_failure(tmp_path):
+    """Prove a permanently-failing export logs a claimed+final_failed attempt pair and still completes the run."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _PermanentFailureTarget()
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+    )
+
+    worker.process_next()
+
+    with Session(store.engine) as session:
+        run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", "w1"))
+        attempt_statuses = session.execute(
+            select(SyncAttemptRow.status).where(
+                SyncAttemptRow.tenant_id == "tenant_a",
+                SyncAttemptRow.source_system == "source_a",
+                SyncAttemptRow.target_system == "target_a",
+                SyncAttemptRow.run_id == "w1",
+            )
+        ).scalars().all()
+
+    assert run is not None
+    assert run.status == "completed"
+    assert sorted(attempt_statuses) == ["claimed", "final_failed"]
+
+
+def test_worker_leaves_run_in_progress_when_page_is_not_terminalized(tmp_path):
+    """Prove a run stays in_progress (not completed) while retryable work is still pending reclaim."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    source = _StaticSource(
+        {
+            None: InvoiceBatch(
+                invoices=[_invoice("tenant_a", "inv_1")],
+                next_cursor="1",
+                has_more=False,
+            )
+        }
+    )
+    target = _RecordingTarget(fail_times=10)
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": target},
+        max_attempts=1,
+        sleep_fn=lambda _delay: None,
+    )
+
+    worker.process_next()
+
+    with Session(store.engine) as session:
+        run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", "w1"))
+
+    assert run is not None
+    assert run.status == "in_progress"
