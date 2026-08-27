@@ -2,7 +2,7 @@ from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from ..domain.invoice import Invoice
+from ..models import Invoice
 
 
 class InvoiceBatch(BaseModel):

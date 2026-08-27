@@ -1,4 +1,4 @@
-from ..domain.invoice import Invoice
+from ..models import Invoice
 from .base import ExportedInvoice
 
 

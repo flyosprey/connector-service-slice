@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from invoice_sync.domain import normalize_invoice_payload
+from invoice_sync.models import normalize_invoice_payload
 
 
 def test_normalize_invoice_payload_handles_numeric_customer_id():

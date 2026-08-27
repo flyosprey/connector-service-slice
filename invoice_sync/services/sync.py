@@ -7,7 +7,7 @@ import time
 from pydantic import BaseModel, ConfigDict
 
 from ..connectors import SourceConnector, TargetConnector
-from ..domain.errors import RateLimitSyncError, RetryableSyncError
+from ..errors import RateLimitSyncError, RetryableSyncError
 from ..repositories.sync_state import SQLiteStateStore
 
 

@@ -1,6 +1,6 @@
 import pytest
 
-from invoice_sync.domain.errors import (
+from invoice_sync.errors import (
     IdempotencyKeyMismatchError,
     InvalidLedgerTransitionError,
     LedgerValidationError,

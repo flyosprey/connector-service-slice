@@ -1,5 +1,5 @@
 from invoice_sync.connectors import FakeTargetConnector, FixtureSourceConnector
-from invoice_sync.domain import Invoice
+from invoice_sync.models import Invoice
 
 
 def _invoice(source_id: str) -> Invoice:

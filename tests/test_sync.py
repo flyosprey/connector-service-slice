@@ -3,8 +3,8 @@ from datetime import datetime, timezone
 import pytest
 
 from invoice_sync.connectors import FakeTargetConnector, FixtureSourceConnector
-from invoice_sync.domain import Invoice
-from invoice_sync.domain.errors import RateLimitSyncError, RetryableSyncError
+from invoice_sync.models import Invoice
+from invoice_sync.errors import RateLimitSyncError, RetryableSyncError
 from invoice_sync.repositories.sync_state import SQLiteStateStore
 import invoice_sync.services.sync as sync_service
 from invoice_sync.services.sync import (

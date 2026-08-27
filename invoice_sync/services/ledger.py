@@ -2,7 +2,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..domain.errors import (
+from ..errors import (
     IdempotencyKeyMismatchError,
     InvalidLedgerTransitionError,
     LedgerValidationError,
