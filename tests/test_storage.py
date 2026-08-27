@@ -1,4 +1,6 @@
-from invoice_sync.repositories.sync_state import SQLiteStateStore
+from sqlalchemy.orm import Session
+
+from invoice_sync.repositories.sync_state import SQLiteStateStore, SyncAttemptRow, SyncRunRow
 
 
 def test_store_persists_checkpoint_and_mapping(tmp_path):
@@ -49,11 +51,6 @@ def test_record_mapping_upserts_existing_rows(tmp_path):
         "target_id": "tgt_2",
         "idempotency_key": "second",
     }
-
-
-from sqlalchemy.orm import Session
-
-from invoice_sync.repositories.sync_state import SQLiteStateStore, SyncAttemptRow, SyncRunRow
 
 
 def test_create_run_and_update_run_status(tmp_path):
