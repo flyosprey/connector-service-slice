@@ -65,7 +65,6 @@ def test_scheduler_enqueues_work_per_active_binding(tmp_path):
     assert items[0].status == "pending"
 
 
-
 def test_scheduler_creates_a_sync_run_row_per_enqueued_work_item(tmp_path):
     """Prove plan_once() creates a matching sync_runs row so runs are observable from creation."""
     store = _store(tmp_path)
