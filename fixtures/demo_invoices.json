@@ -18,5 +18,15 @@
         "currency": "EUR",
         "status": "open",
         "total_amount": "60"
+    },
+    {
+        "tenant_id": "tenant_a",
+        "source_system": "source_a",
+        "source_id": "inv_3",
+        "number": "INV-3",
+        "customer_ref": "cust_3",
+        "currency": "EUR",
+        "status": "open",
+        "total_amount": "45"
     }
 ]

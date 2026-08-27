@@ -4,7 +4,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from invoice_sync import FakeTargetConnector, FixtureSourceConnector, Invoice, load_fixture_invoices
-from invoice_sync.errors import RetryableSyncError
+from invoice_sync.errors import PermanentSyncError, RetryableSyncError
 from invoice_sync.repositories.sync_state import (
     IntegrationBindingRow,
     SQLiteStateStore,
@@ -17,7 +17,7 @@ from invoice_sync.services.worker import WorkerService
 
 
 class RetryOnceTarget(FakeTargetConnector):
-    """Fail the first export so the demo visibly exercises retry recovery."""
+    """Fail the first export so the demo visibly exercises retry recovery, and always reject inv_3."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -25,6 +25,8 @@ class RetryOnceTarget(FakeTargetConnector):
 
     def export_invoice(self, invoice: Invoice, idempotency_key: str):
         self.attempts += 1
+        if invoice.source_id == "inv_3":
+            raise PermanentSyncError("simulated permanently invalid invoice")
         if self.attempts == 1:
             raise RetryableSyncError("simulated temporary target outage")
         return super().export_invoice(invoice, idempotency_key)
