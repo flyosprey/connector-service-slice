@@ -1,4 +1,5 @@
 from pathlib import Path
+from uuid import uuid4
 
 from sqlalchemy import Boolean, ForeignKeyConstraint, Index, String, create_engine, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -245,3 +246,101 @@ class SQLiteStateStore:
             if row is None:
                 return None
             return {"target_id": row.target_record_id, "idempotency_key": row.idempotency_key}
+
+    def create_run(
+        self,
+        tenant_id: str,
+        source_system: str,
+        target_system: str,
+        run_id: str,
+        status: str = "pending",
+        session: Session | None = None,
+    ) -> None:
+        """Insert a sync run row so scheduling and worker progress share one observability record."""
+        if session is None:
+            with Session(self.engine) as own_session:
+                self.create_run(
+                    tenant_id,
+                    source_system,
+                    target_system,
+                    run_id,
+                    status=status,
+                    session=own_session,
+                )
+                own_session.commit()
+            return
+
+        session.add(
+            SyncRunRow(
+                tenant_id=tenant_id,
+                source_system=source_system,
+                target_system=target_system,
+                run_id=run_id,
+                status=status,
+            )
+        )
+
+    def update_run_status(
+        self,
+        tenant_id: str,
+        source_system: str,
+        target_system: str,
+        run_id: str,
+        status: str,
+        session: Session | None = None,
+    ) -> None:
+        """Update a run's status so operators can see scheduling/worker progress without re-deriving it."""
+        if session is None:
+            with Session(self.engine) as own_session:
+                self.update_run_status(
+                    tenant_id,
+                    source_system,
+                    target_system,
+                    run_id,
+                    status,
+                    session=own_session,
+                )
+                own_session.commit()
+            return
+
+        row = session.get(SyncRunRow, (tenant_id, source_system, target_system, run_id))
+        if row is not None:
+            row.status = status
+
+    def record_attempt(
+        self,
+        tenant_id: str,
+        source_system: str,
+        target_system: str,
+        run_id: str,
+        status: str,
+        session: Session | None = None,
+    ) -> str:
+        """Insert one attempt row per invoice-level outcome so retries and failures stay auditable per run."""
+        attempt_id = uuid4().hex
+        if session is None:
+            with Session(self.engine) as own_session:
+                own_session.add(
+                    SyncAttemptRow(
+                        tenant_id=tenant_id,
+                        source_system=source_system,
+                        target_system=target_system,
+                        run_id=run_id,
+                        attempt_id=attempt_id,
+                        status=status,
+                    )
+                )
+                own_session.commit()
+            return attempt_id
+
+        session.add(
+            SyncAttemptRow(
+                tenant_id=tenant_id,
+                source_system=source_system,
+                target_system=target_system,
+                run_id=run_id,
+                attempt_id=attempt_id,
+                status=status,
+            )
+        )
+        return attempt_id

@@ -49,3 +49,50 @@ def test_record_mapping_upserts_existing_rows(tmp_path):
         "target_id": "tgt_2",
         "idempotency_key": "second",
     }
+
+
+from sqlalchemy.orm import Session
+
+from invoice_sync.repositories.sync_state import SQLiteStateStore, SyncAttemptRow, SyncRunRow
+
+
+def test_create_run_and_update_run_status(tmp_path):
+    """Prove sync run rows can be created and their status updated so runs are auditable end to end."""
+    store = SQLiteStateStore(tmp_path / "sync.db")
+    store.initialize()
+
+    store.create_run("tenant_a", "source_a", "target_a", "run_1")
+    with Session(store.engine) as session:
+        run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", "run_1"))
+    assert run is not None
+    assert run.status == "pending"
+
+    store.update_run_status("tenant_a", "source_a", "target_a", "run_1", "completed")
+    with Session(store.engine) as session:
+        run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", "run_1"))
+    assert run.status == "completed"
+
+
+def test_update_run_status_is_a_noop_for_unknown_run(tmp_path):
+    """Prove updating a missing run does not raise so callers can update defensively."""
+    store = SQLiteStateStore(tmp_path / "sync.db")
+    store.initialize()
+
+    store.update_run_status("tenant_a", "source_a", "target_a", "missing_run", "completed")
+
+
+def test_record_attempt_writes_row_linked_to_run(tmp_path):
+    """Prove attempt rows persist per run so per-invoice outcomes are auditable."""
+    store = SQLiteStateStore(tmp_path / "sync.db")
+    store.initialize()
+    store.create_run("tenant_a", "source_a", "target_a", "run_1")
+
+    attempt_id = store.record_attempt("tenant_a", "source_a", "target_a", "run_1", "claimed")
+
+    with Session(store.engine) as session:
+        attempt = session.get(
+            SyncAttemptRow,
+            ("tenant_a", "source_a", "target_a", "run_1", attempt_id),
+        )
+    assert attempt is not None
+    assert attempt.status == "claimed"
