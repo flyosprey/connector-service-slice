@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from invoice_sync.connectors import InvoiceBatch
+from invoice_sync.connectors import FakeTargetConnector, FixtureSourceConnector, InvoiceBatch
 from invoice_sync.models import Invoice
 from invoice_sync.errors import PermanentSyncError, RateLimitSyncError, RetryableSyncError, VerificationNeededSyncError
 from invoice_sync.services.telemetry import MetricsSink
@@ -14,6 +14,7 @@ from invoice_sync.repositories.sync_state import (
     TenantRow,
     WorkItemRow,
 )
+from invoice_sync.services.scheduler import SchedulerService
 from invoice_sync.services.sync import calculate_retry_delay
 from invoice_sync.services.worker import WorkerService
 
@@ -28,6 +29,23 @@ class _StaticSource:
     def fetch_invoices(self, cursor: str | None = None) -> InvoiceBatch:
         """Return the page for the cursor so tests can control terminal and non-terminal outcomes."""
         return self.pages[cursor]
+
+
+class _BindingDeactivatingSource(FixtureSourceConnector):
+    """Deactivate its binding during fetch so successor gating observes current database state."""
+
+    def __init__(self, store: SQLiteStateStore, invoices: list[Invoice], batch_size: int):
+        super().__init__(invoices, batch_size=batch_size)
+        self.store = store
+
+    def fetch_invoices(self, cursor: str | None = None) -> InvoiceBatch:
+        page = super().fetch_invoices(cursor)
+        with Session(self.store.engine) as session:
+            binding = session.get(IntegrationBindingRow, ("tenant_a", "source_a", "target_a"))
+            assert binding is not None
+            binding.is_active = False
+            session.commit()
+        return page
 
 
 class _RecordingTarget:
@@ -140,7 +158,7 @@ def _seed_binding_and_item(store: SQLiteStateStore, work_item_id: str = "w1") ->
 
 
 def test_worker_processes_page_writes_mappings_and_advances_checkpoint_after_terminalization(tmp_path):
-    """Prove worker marks exports terminal and advances checkpoint only after the whole page is terminal."""
+    """Prove worker marks exports terminal, advances checkpoint, and persists the source-exhausted marker for the final page."""
     store = _store(tmp_path)
     _seed_binding_and_item(store)
     source = _StaticSource(
@@ -165,6 +183,11 @@ def test_worker_processes_page_writes_mappings_and_advances_checkpoint_after_ter
     assert store.get_checkpoint("tenant_a", "source_a", "target_a") == "2"
     assert store.get_mapping("tenant_a", "source_a", "inv_1", "target_a") is not None
     assert store.get_mapping("tenant_a", "source_a", "inv_2", "target_a") is not None
+
+    checkpoint_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert checkpoint_state is not None
+    assert checkpoint_state.cursor == "2"
+    assert checkpoint_state.is_source_exhausted is True
 
     with Session(store.engine) as session:
         states = session.execute(select(IdempotencyLedgerRow.state).order_by(IdempotencyLedgerRow.source_invoice_id)).scalars().all()
@@ -468,8 +491,15 @@ def test_worker_rolls_back_checkpoint_when_checkpoint_write_fails(tmp_path, monk
 
     original_save_checkpoint = store.save_checkpoint
 
-    def _failing_save_checkpoint(tenant_id, source_system, target_system, cursor, session=None):
-        original_save_checkpoint(tenant_id, source_system, target_system, cursor, session=session)
+    def _failing_save_checkpoint(tenant_id, source_system, target_system, cursor, is_source_exhausted=False, session=None):
+        original_save_checkpoint(
+            tenant_id,
+            source_system,
+            target_system,
+            cursor,
+            is_source_exhausted=is_source_exhausted,
+            session=session,
+        )
         raise RuntimeError("checkpoint write failed")
 
     monkeypatch.setattr(store, "save_checkpoint", _failing_save_checkpoint)
@@ -694,3 +724,225 @@ def test_worker_leaves_run_in_progress_when_page_is_not_terminalized(tmp_path):
 
     assert run is not None
     assert run.status == "in_progress"
+
+
+def test_worker_enqueues_successor_run_when_terminal_page_has_more(tmp_path):
+    """Prove a terminal page atomically completes its parent, queues exactly one successor run, and marks the source not-yet-exhausted."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    worker = WorkerService(
+        store,
+        sources={
+            "source_a": FixtureSourceConnector(
+                [_invoice("tenant_a", "inv_1"), _invoice("tenant_a", "inv_2")],
+                batch_size=1,
+            )
+        },
+        targets={"target_a": FakeTargetConnector()},
+        sleep_fn=lambda _delay: None,
+    )
+
+    assert worker.process_next() is True
+
+    with Session(store.engine) as session:
+        work_items = session.execute(select(WorkItemRow)).scalars().all()
+        pending = [item for item in work_items if item.status == "pending"]
+        parent = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1"))
+        runs = session.execute(select(SyncRunRow)).scalars().all()
+
+    assert parent is not None
+    assert parent.status == "completed"
+    assert len(work_items) == 2
+    assert len(pending) == 1
+    assert pending[0].work_item_id != "w1"
+    assert len(runs) == 2
+    assert {(run.run_id, run.status) for run in runs} == {
+        ("w1", "completed"),
+        (pending[0].work_item_id, "pending"),
+    }
+
+    checkpoint_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert checkpoint_state is not None
+    assert checkpoint_state.is_source_exhausted is False
+
+
+def test_worker_does_not_enqueue_successor_when_binding_deactivates_during_page(tmp_path):
+    """Prove deactivation pauses chaining without rolling back the terminal parent page."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    source = _BindingDeactivatingSource(
+        store,
+        [_invoice("tenant_a", "inv_1"), _invoice("tenant_a", "inv_2")],
+        batch_size=1,
+    )
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": FakeTargetConnector()},
+        sleep_fn=lambda _delay: None,
+    )
+
+    assert worker.process_next() is True
+
+    checkpoint_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert checkpoint_state is not None
+    assert checkpoint_state.cursor == "1"
+    assert checkpoint_state.is_source_exhausted is False
+    assert store.get_mapping("tenant_a", "source_a", "inv_1", "target_a") is not None
+
+    with Session(store.engine) as session:
+        parent = session.get(WorkItemRow, ("tenant_a", "source_a", "target_a", "w1"))
+        parent_run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", "w1"))
+        binding = session.get(IntegrationBindingRow, ("tenant_a", "source_a", "target_a"))
+        ledger_state = session.get(
+            IdempotencyLedgerRow,
+            ("tenant_a", "source_a", "inv_1", "target_a", "v1"),
+        ).state
+        work_items = session.execute(select(WorkItemRow)).scalars().all()
+        runs = session.execute(select(SyncRunRow)).scalars().all()
+
+    assert parent is not None
+    assert parent.status == "completed"
+    assert parent_run is not None
+    assert parent_run.status == "completed"
+    assert binding is not None
+    assert binding.is_active is False
+    assert ledger_state == "exported"
+    assert [(item.work_item_id, item.status) for item in work_items] == [("w1", "completed")]
+    assert [(run.run_id, run.status) for run in runs] == [("w1", "completed")]
+
+
+def test_worker_processes_successor_chain_until_all_source_pages_complete(tmp_path):
+    """Prove successor work continues across every page, leaves the queue fully drained, and marks the source exhausted only at the final page."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    invoices = [_invoice("tenant_a", f"inv_{index}") for index in range(1, 6)]
+    source_page_count = 3
+    target = FakeTargetConnector()
+    worker = WorkerService(
+        store,
+        sources={"source_a": FixtureSourceConnector(invoices, batch_size=2)},
+        targets={"target_a": target},
+        sleep_fn=lambda _delay: None,
+    )
+
+    while worker.process_next():
+        pass
+
+    with Session(store.engine) as session:
+        exported_invoice_ids = session.execute(
+            select(IdempotencyLedgerRow.source_invoice_id)
+            .where(IdempotencyLedgerRow.state == "exported")
+            .order_by(IdempotencyLedgerRow.source_invoice_id)
+        ).scalars().all()
+        completed_work_items = session.execute(
+            select(WorkItemRow).where(WorkItemRow.status == "completed")
+        ).scalars().all()
+        pending_work_items = session.execute(
+            select(WorkItemRow).where(WorkItemRow.status == "pending")
+        ).scalars().all()
+        completed_runs = session.execute(
+            select(SyncRunRow).where(SyncRunRow.status == "completed")
+        ).scalars().all()
+
+    assert exported_invoice_ids == sorted(invoice.source_id for invoice in invoices)
+    assert len(completed_work_items) == source_page_count
+    assert len(completed_runs) == source_page_count
+    assert pending_work_items == []
+    assert store.get_checkpoint("tenant_a", "source_a", "target_a") == str(len(invoices))
+    assert worker.process_next() is False
+
+    checkpoint_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert checkpoint_state is not None
+    assert checkpoint_state.is_source_exhausted is True
+
+
+
+def test_scheduler_stays_idle_for_exhausted_checkpoint_and_never_reprobes_appended_source_invoices(tmp_path):
+    """Prove a drained fixture source stays idle even after new invoices are appended.
+
+    This documents an intentional limitation of the generic, cursor-only checkpoint contract:
+    once a binding's persisted checkpoint is marked source-exhausted, the scheduler trusts that
+    durable fact and never re-probes the source connector to look for newly appended records.
+    Discovering new data after a completed cursor scan is out of scope here; that would need a
+    different signal (e.g. a webhook, a manual checkpoint reset, or a richer source contract that
+    promises safe repeated reads) rather than speculative re-fetching.
+    """
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    invoices = [_invoice("tenant_a", "inv_1"), _invoice("tenant_a", "inv_2")]
+    source = FixtureSourceConnector(invoices, batch_size=1)
+    worker = WorkerService(
+        store,
+        sources={"source_a": source},
+        targets={"target_a": FakeTargetConnector()},
+        sleep_fn=lambda _delay: None,
+    )
+
+    while worker.process_next():
+        pass
+
+    checkpoint_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert checkpoint_state is not None
+    assert checkpoint_state.is_source_exhausted is True
+
+    scheduler = SchedulerService(store, sources={"source_a": source})
+    with Session(store.engine) as session:
+        completed_work_items = len(
+            session.execute(select(WorkItemRow).where(WorkItemRow.status == "completed")).scalars().all()
+        )
+        completed_runs = len(
+            session.execute(select(SyncRunRow).where(SyncRunRow.status == "completed")).scalars().all()
+        )
+        attempts = len(session.execute(select(SyncAttemptRow)).scalars().all())
+
+    assert scheduler.plan_once() == 0
+
+    with Session(store.engine) as session:
+        assert len(session.execute(select(WorkItemRow)).scalars().all()) == completed_work_items
+        assert len(session.execute(select(SyncRunRow)).scalars().all()) == completed_runs
+        assert len(session.execute(select(SyncAttemptRow)).scalars().all()) == attempts
+
+    extended_source = FixtureSourceConnector(
+        [*invoices, _invoice("tenant_a", "inv_3")],
+        batch_size=1,
+    )
+    resumed_scheduler = SchedulerService(store, sources={"source_a": extended_source})
+
+    # Documented limitation: the newly appended inv_3 stays unscheduled because the scheduler
+    # never calls the source connector to check for it; only a persisted, non-exhausted (or
+    # absent) checkpoint schedules new work.
+    assert resumed_scheduler.plan_once() == 0
+
+
+def test_worker_does_not_enqueue_successor_for_nonterminal_page(tmp_path):
+    """Prove retry exhaustion leaves only the original work and run pending without checkpoint advance."""
+    store = _store(tmp_path)
+    _seed_binding_and_item(store, work_item_id="w1")
+    store.create_run("tenant_a", "source_a", "target_a", "w1")
+    worker = WorkerService(
+        store,
+        sources={
+            "source_a": FixtureSourceConnector(
+                [_invoice("tenant_a", "inv_1"), _invoice("tenant_a", "inv_2")],
+                batch_size=1,
+            )
+        },
+        targets={"target_a": _RecordingTarget(fail_times=10)},
+        max_attempts=1,
+        sleep_fn=lambda _delay: None,
+    )
+
+    assert worker.process_next() is True
+
+    with Session(store.engine) as session:
+        work_items = session.execute(select(WorkItemRow)).scalars().all()
+        runs = session.execute(select(SyncRunRow)).scalars().all()
+
+    assert [(item.work_item_id, item.status) for item in work_items] == [("w1", "pending")]
+    assert [(run.run_id, run.status) for run in runs] == [("w1", "in_progress")]
+    assert store.get_checkpoint("tenant_a", "source_a", "target_a") is None

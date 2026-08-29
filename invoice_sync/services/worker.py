@@ -1,6 +1,7 @@
 import logging
 import random
 import time
+from uuid import uuid4
 
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
@@ -10,7 +11,7 @@ from ..errors import PermanentSyncError, RetryableSyncError, VerificationNeededS
 from .ledger import LedgerEntry, LedgerService
 from .sync import retry_delay_for_error
 from .telemetry import MetricsSink
-from ..repositories.sync_state import SQLiteStateStore, WorkItemRow
+from ..repositories.sync_state import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
 
 
 class WorkerService:
@@ -98,7 +99,7 @@ class WorkerService:
         return updated.rowcount == 1
 
     def _process_item(self, work_item: WorkItemRow) -> None:
-        """Process exactly one source page and checkpoint only when every invoice reached a terminal outcome."""
+        """Process exactly one source page and checkpoint (with its exhaustion marker) only when every invoice reached a terminal outcome."""
         source = self.sources[work_item.source_system]
         target = self.targets[work_item.target_system]
         run_id = work_item.work_item_id
@@ -187,6 +188,7 @@ class WorkerService:
                     work_item.source_system,
                     work_item.target_system,
                     page.next_cursor,
+                    is_source_exhausted=not page.has_more,
                     session=session,
                 )
                 row.status = "completed"
@@ -198,9 +200,46 @@ class WorkerService:
                     "completed",
                     session=session,
                 )
+                if page.has_more and self._is_binding_active(session, work_item):
+                    session.flush()
+                    next_work_item_id = uuid4().hex
+                    session.add(
+                        WorkItemRow(
+                            tenant_id=work_item.tenant_id,
+                            source_system=work_item.source_system,
+                            target_system=work_item.target_system,
+                            work_item_id=next_work_item_id,
+                            status="pending",
+                        )
+                    )
+                    self.store.create_run(
+                        work_item.tenant_id,
+                        work_item.source_system,
+                        work_item.target_system,
+                        next_work_item_id,
+                        status="pending",
+                        session=session,
+                    )
             else:
                 row.status = "pending"
             session.commit()
+
+    @staticmethod
+    def _is_binding_active(session: Session, work_item: WorkItemRow) -> bool:
+        """Return whether the exact tenant binding still exists and remains active."""
+        active_binding = session.execute(
+            select(IntegrationBindingRow.tenant_id)
+            .join(TenantRow, TenantRow.id == IntegrationBindingRow.tenant_id)
+            .where(
+                TenantRow.id == work_item.tenant_id,
+                TenantRow.is_active.is_(True),
+                IntegrationBindingRow.tenant_id == work_item.tenant_id,
+                IntegrationBindingRow.source_system == work_item.source_system,
+                IntegrationBindingRow.target_system == work_item.target_system,
+                IntegrationBindingRow.is_active.is_(True),
+            )
+        ).first()
+        return active_binding is not None
 
     def _process_invoice(
         self,

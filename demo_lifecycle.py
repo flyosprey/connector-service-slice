@@ -15,7 +15,6 @@ from invoice_sync.repositories.sync_state import (
     SyncRunRow,
     TenantRow,
 )
-from invoice_sync.services.ops_api import load_invoice_events
 from invoice_sync.services.reconcile import reconcile_window
 from invoice_sync.services.scheduler import SchedulerService
 from invoice_sync.services.worker import WorkerService
@@ -39,16 +38,21 @@ class RetryOnceTarget(FakeTargetConnector):
 
 def _seed_tenant(store: SQLiteStateStore) -> None:
     with Session(store.engine) as session:
-        session.add(TenantRow(id="tenant_a", is_active=True))
-        session.add(
-            IntegrationBindingRow(
-                tenant_id="tenant_a",
-                source_system="source_a",
-                target_system="target_a",
-                is_active=True,
-                config=None,
+        if session.get(TenantRow, "tenant_a") is None:
+            session.add(TenantRow(id="tenant_a", is_active=True))
+        if session.get(
+            IntegrationBindingRow,
+            ("tenant_a", "source_a", "target_a"),
+        ) is None:
+            session.add(
+                IntegrationBindingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    target_system="target_a",
+                    is_active=True,
+                    config=None,
+                )
             )
-        )
         session.commit()
 
 
@@ -56,6 +60,14 @@ def _run_summary(store: SQLiteStateStore, run_id: str) -> str:
     """Describe one sync run's status and attempt outcome counts so output reflects real instrumentation."""
     with Session(store.engine) as session:
         run = session.get(SyncRunRow, ("tenant_a", "source_a", "target_a", run_id))
+    status = run.status if run is not None else "unknown"
+    counts = _run_attempt_counts(store, run_id)
+    return f"sync_runs=1 (status={status}); sync_attempts={sum(counts.values())} {dict(counts)}"
+
+
+def _run_attempt_counts(store: SQLiteStateStore, run_id: str) -> Counter[str]:
+    """Count durable attempt outcomes for one run."""
+    with Session(store.engine) as session:
         attempt_statuses = session.execute(
             select(SyncAttemptRow.status).where(
                 SyncAttemptRow.tenant_id == "tenant_a",
@@ -64,9 +76,7 @@ def _run_summary(store: SQLiteStateStore, run_id: str) -> str:
                 SyncAttemptRow.run_id == run_id,
             )
         ).scalars().all()
-    status = run.status if run is not None else "unknown"
-    counts = dict(Counter(attempt_statuses))
-    return f"sync_runs=1 (status={status}); sync_attempts={len(attempt_statuses)} {counts}"
+    return Counter(dict(sorted(Counter(attempt_statuses).items())))
 
 
 def _ledger_state(store: SQLiteStateStore, source_invoice_id: str) -> str:
@@ -85,6 +95,7 @@ def run_demo(db_path: Path) -> str:
     store = SQLiteStateStore(db_path)
     store.initialize()
     _seed_tenant(store)
+    store.save_checkpoint("tenant_a", "source_a", "target_a", None)
 
     source = FixtureSourceConnector(load_fixture_invoices(), batch_size=2)
     target = RetryOnceTarget()
@@ -101,44 +112,53 @@ def run_demo(db_path: Path) -> str:
 
     scheduled = scheduler.plan_once()
     run_id_1 = scheduler.list_pending_items()[0].work_item_id
-    output.append(f"1. schedule: enqueued {scheduled} work item")
+    output.append(f"1. schedule: enqueued {scheduled} initial work item")
+
+    worker.process_next()
+    checkpoint = store.get_checkpoint("tenant_a", "source_a", "target_a")
+    first_page_attempts = _run_attempt_counts(store, run_id_1)
+    if first_page_attempts["exported"]:
+        first_page_outcome = (
+            "exported 2 invoices; "
+            f"retryable failure recovered after {target.attempts} target attempts"
+        )
+    else:
+        first_page_outcome = "idempotent replay made no new target exports"
+    output.append(
+        f"2. first page: {first_page_outcome}; "
+        f"checkpoint={checkpoint}; automatic successors pending={len(scheduler.list_pending_items())}; "
+        f"{_run_summary(store, run_id_1)}"
+    )
+
+    replay_checkpoint = checkpoint
+    store.save_checkpoint("tenant_a", "source_a", "target_a", None)
+    run_id_2 = scheduler.list_pending_items()[0].work_item_id
+    output.append(
+        "3. replay setup: "
+        f"manually reset checkpoint from {replay_checkpoint} to None; "
+        "processing the already-pending successor"
+    )
 
     worker.process_next()
     checkpoint = store.get_checkpoint("tenant_a", "source_a", "target_a")
     output.append(
-        "2. worker processing: exported 2 invoices; "
-        f"retryable failure recovered after {target.attempts} target attempts; "
-        f"checkpoint={checkpoint}; {_run_summary(store, run_id_1)}"
+        "4. idempotent replay: "
+        f"target exports unchanged at {len(target._exports)}; "
+        f"checkpoint={checkpoint}; automatic successors pending={len(scheduler.list_pending_items())}; "
+        f"{_run_summary(store, run_id_2)}"
     )
 
-    store.save_checkpoint("tenant_a", "source_a", "target_a", None)
-    replay_scheduled = scheduler.plan_once()
-    run_id_2 = scheduler.list_pending_items()[0].work_item_id
-    worker.process_next()
-    output.append(
-        "3. replay: "
-        f"enqueued {replay_scheduled} work item; target exports unchanged at "
-        f"{len(target._exports)} (idempotent); {_run_summary(store, run_id_2)}"
-    )
-
-    page2_scheduled = scheduler.plan_once()
     run_id_3 = scheduler.list_pending_items()[0].work_item_id
     worker.process_next()
+    checkpoint_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
     output.append(
-        "4. second page: "
-        f"enqueued {page2_scheduled} work item; inv_3 ledger_state={_ledger_state(store, 'inv_3')}; "
+        "5. terminal page: "
+        f"inv_3 ledger_state={_ledger_state(store, 'inv_3')}; "
+        f"checkpoint={checkpoint_state.cursor}; "
+        f"source_exhausted={checkpoint_state.is_source_exhausted}; "
+        f"automatic successors pending={len(scheduler.list_pending_items())}; "
         f"{_run_summary(store, run_id_3)}"
     )
-
-    events = load_invoice_events(
-        store,
-        tenant_id="tenant_a",
-        source_system="source_a",
-        source_invoice_id="inv_1",
-        target_system="target_a",
-    )
-    states = [event["state"] for event in events if event["event_type"] == "ledger"]
-    output.append(f"5. trace: inv_1 events={len(events)}; ledger_states={states}")
 
     drifts = reconcile_window(
         store,

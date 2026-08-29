@@ -93,3 +93,81 @@ def test_record_attempt_writes_row_linked_to_run(tmp_path):
         )
     assert attempt is not None
     assert attempt.status == "claimed"
+
+
+def test_get_checkpoint_state_returns_none_when_no_checkpoint_exists(tmp_path):
+    """Prove a binding with no persisted checkpoint yet is distinguishable from an exhausted one."""
+    store = SQLiteStateStore(tmp_path / "sync.db")
+    store.initialize()
+
+    assert store.get_checkpoint_state("tenant_a", "source_a", "target_a") is None
+
+
+def test_save_checkpoint_persists_exhaustion_marker_and_get_checkpoint_state_reflects_it(tmp_path):
+    """Prove the exhaustion marker round-trips alongside the cursor so scheduling can trust durable state."""
+    store = SQLiteStateStore(tmp_path / "sync.db")
+    store.initialize()
+
+    store.save_checkpoint("tenant_a", "source_a", "target_a", "cursor_5", is_source_exhausted=True)
+
+    state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert state is not None
+    assert state.cursor == "cursor_5"
+    assert state.is_source_exhausted is True
+
+    store.save_checkpoint("tenant_a", "source_a", "target_a", "cursor_6", is_source_exhausted=False)
+
+    updated_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert updated_state.cursor == "cursor_6"
+    assert updated_state.is_source_exhausted is False
+
+
+def test_save_checkpoint_defaults_to_not_exhausted_for_backward_compatible_callers(tmp_path):
+    """Prove callers that omit the exhaustion flag keep the safe default so legacy call sites remain valid."""
+    store = SQLiteStateStore(tmp_path / "sync.db")
+    store.initialize()
+
+    store.save_checkpoint("tenant_a", "source_a", "target_a", "cursor_1")
+
+    state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert state.is_source_exhausted is False
+
+
+def test_initialize_migrates_pre_existing_sync_checkpoints_table_missing_exhaustion_column(tmp_path):
+    """Prove initialize() safely adds the exhaustion column to a database file created before this feature existed."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    raw_connection = sqlite3.connect(str(db_path))
+    try:
+        raw_connection.execute(
+            """
+            CREATE TABLE sync_checkpoints (
+                tenant_id VARCHAR NOT NULL,
+                source_system VARCHAR NOT NULL,
+                target_system VARCHAR NOT NULL,
+                cursor VARCHAR,
+                PRIMARY KEY (tenant_id, source_system, target_system)
+            )
+            """
+        )
+        raw_connection.execute(
+            "INSERT INTO sync_checkpoints (tenant_id, source_system, target_system, cursor) VALUES (?, ?, ?, ?)",
+            ("tenant_a", "source_a", "target_a", "legacy_cursor"),
+        )
+        raw_connection.commit()
+    finally:
+        raw_connection.close()
+
+    store = SQLiteStateStore(db_path)
+    store.initialize()
+
+    state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert state is not None
+    assert state.cursor == "legacy_cursor"
+    assert state.is_source_exhausted is False
+
+    store.save_checkpoint("tenant_a", "source_a", "target_a", "new_cursor", is_source_exhausted=True)
+    updated_state = store.get_checkpoint_state("tenant_a", "source_a", "target_a")
+    assert updated_state.cursor == "new_cursor"
+    assert updated_state.is_source_exhausted is True

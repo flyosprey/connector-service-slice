@@ -1,4 +1,5 @@
-from sqlalchemy import event
+import pytest
+from sqlalchemy import insert, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -10,6 +11,13 @@ from invoice_sync.repositories.sync_state import (
     TenantRow,
     WorkItemRow,
 )
+
+
+class _NoCallSource:
+    """Fail loudly if the scheduler ever probes a source connector to decide binding eligibility."""
+
+    def fetch_invoices(self, cursor=None):
+        raise AssertionError("scheduler must not call source connectors to decide scheduling eligibility")
 
 
 def _store(tmp_path):
@@ -199,8 +207,17 @@ def test_work_items_db_guard_blocks_duplicate_active_binding_rows(tmp_path):
             pass
 
 
-def test_scheduler_ignores_db_uniqueness_conflict_when_race_inserts_same_binding(tmp_path):
-    """Prove scheduler gracefully ignores duplicate enqueue races enforced by DB-level uniqueness."""
+def test_scheduler_ignores_db_uniqueness_conflict_when_race_inserts_same_binding(tmp_path, monkeypatch):
+    """Prove scheduler gracefully ignores duplicate enqueue races enforced by DB-level uniqueness.
+
+    The conflicting row is inserted through the scheduler's own session, at the point in
+    plan_once() right after its existing-active check already missed it (simulating another
+    process winning the race), but strictly before this binding's own nested SAVEPOINT begins.
+    That keeps the race committed as part of the outer transaction regardless of the nested
+    insert's later rollback, without requiring two genuinely concurrent SQLite connections to
+    hold overlapping open transactions -- a scenario real SQLite (correctly) does not allow once
+    the pysqlite transaction handling bug is fixed.
+    """
     store = _store(tmp_path)
     with Session(store.engine) as session:
         session.add(TenantRow(id="tenant_a", is_active=True))
@@ -216,34 +233,164 @@ def test_scheduler_ignores_db_uniqueness_conflict_when_race_inserts_same_binding
         session.commit()
 
     scheduler = SchedulerService(store)
+    original_is_exhausted = scheduler._is_binding_source_exhausted
     raced = {"done": False}
 
-    def _race_insert_pending(session, flush_context, instances):
-        if raced["done"]:
-            return
-        for row in session.new:
-            if isinstance(row, WorkItemRow):
-                raced["done"] = True
-                with Session(store.engine) as race_session:
-                    race_session.add(
-                        WorkItemRow(
-                            tenant_id=row.tenant_id,
-                            source_system=row.source_system,
-                            target_system=row.target_system,
-                            work_item_id="race_work_item",
-                            status="pending",
-                        )
-                    )
-                    race_session.commit()
-                return
+    def _race_then_decide(session, binding):
+        if not raced["done"]:
+            raced["done"] = True
+            session.execute(
+                insert(WorkItemRow).values(
+                    tenant_id=binding.tenant_id,
+                    source_system=binding.source_system,
+                    target_system=binding.target_system,
+                    work_item_id="race_work_item",
+                    status="pending",
+                )
+            )
+        return original_is_exhausted(session, binding)
 
-    event.listen(Session, "before_flush", _race_insert_pending)
-    try:
-        enqueued = scheduler.plan_once()
-    finally:
-        event.remove(Session, "before_flush", _race_insert_pending)
+    monkeypatch.setattr(scheduler, "_is_binding_source_exhausted", _race_then_decide)
+
+    enqueued = scheduler.plan_once()
 
     assert enqueued == 0
     assert {(item.tenant_id, item.source_system, item.target_system, item.work_item_id) for item in scheduler.list_pending_items()} == {
         ("tenant_a", "source_a", "target_a", "race_work_item")
     }
+
+
+def test_scheduler_skips_binding_with_persisted_exhausted_checkpoint_without_calling_source(tmp_path):
+    """Prove a persisted exhausted checkpoint schedules zero work and never calls the source connector."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.commit()
+    store.save_checkpoint("tenant_a", "source_a", "target_a", "9", is_source_exhausted=True)
+
+    scheduler = SchedulerService(store, sources={"source_a": _NoCallSource()})
+
+    enqueued = scheduler.plan_once()
+
+    assert enqueued == 0
+    assert scheduler.list_pending_items() == []
+
+
+def test_scheduler_schedules_binding_with_no_checkpoint_without_calling_source(tmp_path):
+    """Prove a binding with no persisted checkpoint yet schedules normally without probing the source."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.commit()
+
+    scheduler = SchedulerService(store, sources={"source_a": _NoCallSource()})
+
+    enqueued = scheduler.plan_once()
+    items = scheduler.list_pending_items()
+
+    assert enqueued == 1
+    assert len(items) == 1
+    assert items[0].source_system == "source_a"
+
+
+def test_scheduler_schedules_binding_with_nonexhausted_persisted_checkpoint_without_calling_source(tmp_path):
+    """Prove a persisted but non-exhausted checkpoint still schedules normally without probing the source."""
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add(
+            IntegrationBindingRow(
+                tenant_id="tenant_a",
+                source_system="source_a",
+                target_system="target_a",
+                is_active=True,
+                config=None,
+            )
+        )
+        session.commit()
+    store.save_checkpoint("tenant_a", "source_a", "target_a", "3", is_source_exhausted=False)
+
+    scheduler = SchedulerService(store, sources={"source_a": _NoCallSource()})
+
+    enqueued = scheduler.plan_once()
+    items = scheduler.list_pending_items()
+
+    assert enqueued == 1
+    assert len(items) == 1
+    assert items[0].source_system == "source_a"
+
+
+def test_scheduler_atomically_rolls_back_earlier_enqueue_when_later_binding_decision_raises(tmp_path, monkeypatch):
+    """Prove one binding's enqueue never survives when a later binding's scheduling decision raises.
+
+    This reproduces a pysqlite SAVEPOINT/RELEASE durability caveat: without the documented
+    SQLAlchemy pysqlite transaction event recipe, the first binding's nested-transaction insert
+    can become durable on disk as soon as its SAVEPOINT is released, even though the surrounding
+    Session never reaches session.commit() because a later binding's decision raises. This test
+    must fail (reproduce the leak) before the engine event fix is applied.
+    """
+    store = _store(tmp_path)
+    with Session(store.engine) as session:
+        session.add(TenantRow(id="tenant_a", is_active=True))
+        session.add_all(
+            [
+                IntegrationBindingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_a",
+                    target_system="target_a",
+                    is_active=True,
+                    config=None,
+                ),
+                IntegrationBindingRow(
+                    tenant_id="tenant_a",
+                    source_system="source_b",
+                    target_system="target_b",
+                    is_active=True,
+                    config=None,
+                ),
+            ]
+        )
+        session.commit()
+
+    original_get_checkpoint_state = store.get_checkpoint_state
+
+    def _raising_get_checkpoint_state(tenant_id, source_system, target_system, session=None):
+        """Simulate the second binding's scheduling decision raising, as a controlled failure-injection hook."""
+        if source_system == "source_b":
+            raise RuntimeError("deliberate scheduler decision failure")
+        return original_get_checkpoint_state(tenant_id, source_system, target_system, session=session)
+
+    monkeypatch.setattr(store, "get_checkpoint_state", _raising_get_checkpoint_state)
+
+    scheduler = SchedulerService(
+        store,
+        sources={"source_a": _NoCallSource(), "source_b": _NoCallSource()},
+    )
+
+    with pytest.raises(RuntimeError, match="deliberate scheduler decision failure"):
+        scheduler.plan_once()
+
+    with Session(store.engine) as fresh_session:
+        work_items = fresh_session.execute(select(WorkItemRow)).scalars().all()
+        runs = fresh_session.execute(select(SyncRunRow)).scalars().all()
+
+    assert work_items == []
+    assert runs == []

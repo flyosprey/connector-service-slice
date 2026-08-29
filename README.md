@@ -14,7 +14,7 @@ uv sync --extra test
 uv run pytest -q
 ```
 
-## Run the demo sync
+## Run the local durable pipeline
 
 ```bash
 uv run python main.py
@@ -24,6 +24,23 @@ Optional:
 
 ```bash
 SYNC_DB_PATH=./invoice-sync.db uv run python main.py
+```
+
+`main.py` initializes the SQLite schema, bootstraps the local
+`tenant_a`/`source_a`/`target_a` fixture configuration, schedules one work
+item initially, and drains the durable `WorkerService` pipeline as workers
+chain across all three fixture invoices one page at a time. With a fresh
+database it prints:
+
+```text
+scheduled=1 processed=3 exported=3
+```
+
+The final checkpoint records that the fixture source is exhausted. Reusing the
+same database therefore performs no source work and prints:
+
+```text
+scheduled=0 processed=0 exported=0
 ```
 
 ## Retry behavior
@@ -40,55 +57,15 @@ When the server provides a valid future delay, that delay takes precedence
 over local backoff. Missing, invalid, or expired values fall back to the
 existing exponential jittered backoff.
 
-Retry limits still apply. In queued `WorkerService` runs, exhausted attempts
-remain retryable and are persisted/emitted through telemetry. In direct
-`sync_tenant()` calls, the final retryable error is re-raised without ledger
-or metrics persistence.
-
-## Direct sync_tenant demo
-
-Run one `sync_tenant()` demo pass against a persistent SQLite file:
-
-```bash
-SYNC_DB_PATH=./sync-prod-like.db uv run python main.py
-```
-
-Run the Ops API against the same state file:
-
-```bash
-SYNC_DB_PATH=./sync-prod-like.db uv run uvicorn main:create_api_app --factory --host 127.0.0.1 --port 8000
-```
-
-## Ops API usage
-
-Trace one invoice timeline:
-
-```bash
-curl "http://127.0.0.1:8000/ops/trace?tenant_id=tenant_a&source_system=source_a&source_invoice_id=inv_1&target_system=target_a"
-```
-
-Request a scoped invoice replay and view the current timeline:
-
-```bash
-curl -X POST "http://127.0.0.1:8000/ops/replay/invoice" \
-  -H "content-type: application/json" \
-  -d '{"tenant_id":"tenant_a","source_system":"source_a","source_invoice_id":"inv_1","target_system":"target_a","semantic_version":"v1"}'
-```
-
-This endpoint acknowledges the scoped replay request and returns the current
-timeline; it does not enqueue or execute a replay.
-
-Run reconciliation in a cursor window:
-
-```bash
-curl -X POST "http://127.0.0.1:8000/ops/reconcile/window" \
-  -H "content-type: application/json" \
-  -d '{"tenant_id":"tenant_a","source_system":"source_a","target_system":"target_a","start_cursor":"0","end_cursor":"100"}'
-```
+Retry limits still apply. `main.py` uses queued `WorkerService` runs, where
+exhausted attempts remain retryable and are persisted/emitted through
+telemetry. `sync_tenant()` remains available as a lower-level direct helper,
+but `main.py` does not call it; direct callers receive the final retryable
+error without ledger or metrics persistence.
 
 ## Environment variables
 
-- `SYNC_DB_PATH`: SQLite database path shared by sync and Ops API processes.  
+- `SYNC_DB_PATH`: SQLite database path used by the local sync process.
   Default: `sync.db`
 
 ## What this slice covers
@@ -98,13 +75,11 @@ curl -X POST "http://127.0.0.1:8000/ops/reconcile/window" \
 - Scheduler-driven work planning and worker execution
 - Connector abstractions plus fixture/fake adapters
 - Tenant-scoped sync with idempotent replay
-- Ops API trace, replay, and reconciliation flows
 - Retryable export failures with telemetry
 
 ## What is intentionally not covered
 
 - Real external APIs
 - Distributed queue infrastructure or managed worker orchestration
-- Production auth/secrets for the Ops API
 - Full reconciliation UI or dashboard
 - Horizontal scale beyond SQLite's single-writer model

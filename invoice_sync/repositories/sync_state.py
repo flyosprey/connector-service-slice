@@ -1,7 +1,8 @@
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import Boolean, ForeignKeyConstraint, Index, String, create_engine, text
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import Boolean, ForeignKeyConstraint, Index, String, create_engine, event, text
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
@@ -41,6 +42,16 @@ class SyncCheckpointRow(Base):
     source_system: Mapped[str] = mapped_column(String, primary_key=True)
     target_system: Mapped[str] = mapped_column(String, primary_key=True)
     cursor: Mapped[str | None] = mapped_column(String, nullable=True)
+    is_source_exhausted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
+class CheckpointState(BaseModel):
+    """Snapshot a durable checkpoint so callers can tell a fresh binding apart from one whose most recent source page was fully exhausted."""
+
+    model_config = ConfigDict(frozen=True)
+
+    cursor: str | None
+    is_source_exhausted: bool
 
 
 class IdempotencyLedgerRow(Base):
@@ -151,10 +162,50 @@ class SQLiteStateStore:
         """Create a store bound to a SQLite file so each test or tenant run can isolate state."""
         self.path = Path(path)
         self.engine = create_engine(f"sqlite+pysqlite:///{self.path}")
+        self._configure_pysqlite_transactions()
+
+    def _configure_pysqlite_transactions(self) -> None:
+        """Apply the documented SQLAlchemy pysqlite recipe so SAVEPOINT/RELEASE respect the surrounding transaction.
+
+        Without this, pysqlite's own implicit transaction handling can treat a SAVEPOINT issued
+        outside of an already-open transaction as if it opened one, so a later RELEASE SAVEPOINT
+        can commit that data to disk immediately. That makes `session.begin_nested()` blocks used
+        by the scheduler/worker durable even when the surrounding Session never calls commit() and
+        an unrelated later step raises. Disabling pysqlite's isolation_level and issuing BEGIN
+        explicitly on SQLAlchemy's "begin" event keeps SAVEPOINT/RELEASE properly nested inside one
+        real transaction that only becomes durable on an explicit commit. WAL journal mode is also
+        enabled so a writer committing on one connection does not need to wait for an unrelated,
+        still-open read transaction on another connection to finish (readers no longer block
+        writers), which keeps this correctness fix compatible with realistic concurrent access.
+        """
+
+        @event.listens_for(self.engine, "connect")
+        def _set_pysqlite_autocommit_mode(dbapi_connection, connection_record):
+            dbapi_connection.isolation_level = None
+            dbapi_connection.execute("PRAGMA journal_mode=WAL")
+
+        @event.listens_for(self.engine, "begin")
+        def _emit_explicit_begin(conn):
+            conn.exec_driver_sql("BEGIN")
 
     def initialize(self) -> None:
         """Create the ORM tables up front so the sync layer can assume persistence exists."""
         Base.metadata.create_all(self.engine)
+        self._migrate_sync_checkpoints_exhaustion_column()
+
+    def _migrate_sync_checkpoints_exhaustion_column(self) -> None:
+        """Safely add the exhaustion marker column to database files created before this feature existed.
+
+        `create_all()` only creates missing tables; it never alters an already-existing table's
+        columns. So a pre-existing sync_checkpoints table from an older schema version needs an
+        explicit, idempotent ALTER TABLE guarded by a PRAGMA table_info check.
+        """
+        with self.engine.begin() as conn:
+            columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(sync_checkpoints)").fetchall()}
+            if "is_source_exhausted" not in columns:
+                conn.exec_driver_sql(
+                    "ALTER TABLE sync_checkpoints ADD COLUMN is_source_exhausted BOOLEAN NOT NULL DEFAULT 0"
+                )
 
     def save_checkpoint(
         self,
@@ -162,9 +213,10 @@ class SQLiteStateStore:
         source_system: str,
         target_system: str,
         cursor: str | None,
+        is_source_exhausted: bool = False,
         session: Session | None = None,
     ) -> None:
-        """Upsert the latest cursor so a failed run can resume from the same point later."""
+        """Upsert the latest cursor and exhaustion marker so a failed run can resume from the same point later."""
         if session is None:
             with Session(self.engine) as own_session:
                 self.save_checkpoint(
@@ -172,6 +224,7 @@ class SQLiteStateStore:
                     source_system,
                     target_system,
                     cursor,
+                    is_source_exhausted=is_source_exhausted,
                     session=own_session,
                 )
                 own_session.commit()
@@ -182,18 +235,40 @@ class SQLiteStateStore:
             source_system=source_system,
             target_system=target_system,
             cursor=cursor,
+            is_source_exhausted=is_source_exhausted,
         )
         stmt = stmt.on_conflict_do_update(
             index_elements=["tenant_id", "source_system", "target_system"],
-            set_={"cursor": stmt.excluded.cursor},
+            set_={"cursor": stmt.excluded.cursor, "is_source_exhausted": stmt.excluded.is_source_exhausted},
         )
         session.execute(stmt)
 
+    def get_checkpoint_state(
+        self,
+        tenant_id: str,
+        source_system: str,
+        target_system: str,
+        session: Session | None = None,
+    ) -> CheckpointState | None:
+        """Return None when no checkpoint has ever been persisted, else the durable cursor and exhaustion marker together.
+
+        Distinguishing "no checkpoint yet" (None) from "checkpoint exists and its source is exhausted"
+        is what lets callers like the scheduler skip work only when a page was truly ever processed
+        to completion, rather than mistaking a brand-new binding for one with nothing left to do.
+        """
+        if session is None:
+            with Session(self.engine) as own_session:
+                return self.get_checkpoint_state(tenant_id, source_system, target_system, session=own_session)
+
+        row = session.get(SyncCheckpointRow, (tenant_id, source_system, target_system))
+        if row is None:
+            return None
+        return CheckpointState(cursor=row.cursor, is_source_exhausted=row.is_source_exhausted)
+
     def get_checkpoint(self, tenant_id: str, source_system: str, target_system: str) -> str | None:
         """Read the stored cursor for a tenant and connector pair so the sync engine knows where to continue."""
-        with Session(self.engine) as session:
-            row = session.get(SyncCheckpointRow, (tenant_id, source_system, target_system))
-            return None if row is None else row.cursor
+        state = self.get_checkpoint_state(tenant_id, source_system, target_system)
+        return None if state is None else state.cursor
 
     def record_mapping(
         self,

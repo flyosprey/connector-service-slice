@@ -27,7 +27,6 @@
 
 - Only one connector pair is implemented.
 - No distributed queue or managed worker platform.
-- No production auth or secret storage.
 - No real reconciliation dashboard.
 - Cursor paging is fixture-friendly rather than source-agnostic.
 
@@ -36,14 +35,13 @@
 - Telemetry counters are in-memory process state; they reset on restart and are not yet exported to Prometheus/OpenTelemetry.
 - Structured transition logs depend on runtime logging configuration and are not shipped to a central sink by default.
 - SQLite remains single-writer oriented, so concurrent worker scale is intentionally bounded for this slice.
-- Ops API endpoints are operational controls without auth in this exercise and must not be internet-exposed as-is.
 
 ## Next production improvements
 
 - Add more source and target connectors.
 - Move local state to a managed database.
 - Harden and export the existing in-memory metrics and structured logs, plus alerts.
-- Implement actual replay execution beyond the current acknowledge-and-return-timeline endpoint, while retaining reconciliation improvements if appropriate.
+- Implement queued replay execution and retain reconciliation improvements where appropriate.
 - Support more source cursor shapes and async target responses.
 
 ## Alerting and SLO notes

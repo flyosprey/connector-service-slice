@@ -5,7 +5,13 @@ from sqlalchemy import Select, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from ..repositories.sync_state import IntegrationBindingRow, SQLiteStateStore, TenantRow, WorkItemRow
+from ..connectors import SourceConnector
+from ..repositories.sync_state import (
+    IntegrationBindingRow,
+    SQLiteStateStore,
+    TenantRow,
+    WorkItemRow,
+)
 
 
 class PendingWorkItem(BaseModel):
@@ -23,9 +29,15 @@ class PendingWorkItem(BaseModel):
 class SchedulerService:
     """Plan tenant-scoped work items so workers can process each active binding independently."""
 
-    def __init__(self, store: SQLiteStateStore):
+    def __init__(
+        self,
+        store: SQLiteStateStore,
+        *,
+        sources: dict[str, SourceConnector] | None = None,
+    ):
         """Bind scheduler to persistent state so planned work survives process restarts."""
         self.store = store
+        self.sources = dict(sources or {})
 
     def plan_once(self) -> int:
         """Enqueue one pending work item per active tenant binding to drive bounded worker pages."""
@@ -41,6 +53,8 @@ class SchedulerService:
                     )
                 ).first()
                 if existing_active is not None:
+                    continue
+                if self._is_binding_source_exhausted(session, binding):
                     continue
                 try:
                     with session.begin_nested():
@@ -71,6 +85,31 @@ class SchedulerService:
             session.commit()
         return enqueued
 
+    def _is_binding_source_exhausted(self, session: Session, binding: IntegrationBindingRow) -> bool:
+        """Return whether the binding's checkpoint durably records its source as exhausted.
+
+        This reads only the persisted checkpoint state and never calls any SourceConnector
+        method: a SourceConnector does not promise that repeated cursor reads are side-effect
+        free or idempotent, so probing it merely to decide whether to plan work is unsafe.
+        Bindings whose source_system was never registered in this scheduler's source registry
+        (including when no registry was supplied at all) keep the original always-eligible
+        behavior, preserving existing no-argument scheduler callers (unit tests, the demo
+        lifecycle) unchanged. Discovering that a checkpoint has no row at all is treated as
+        "never scheduled yet" and is always eligible, distinct from a checkpoint that recorded a
+        completed, exhausted scan.
+        """
+        if binding.source_system not in self.sources:
+            return False
+        checkpoint_state = self.store.get_checkpoint_state(
+            binding.tenant_id,
+            binding.source_system,
+            binding.target_system,
+            session=session,
+        )
+        if checkpoint_state is None:
+            return False
+        return checkpoint_state.is_source_exhausted
+
     @staticmethod
     def _is_active_dedupe_conflict(error: IntegrityError) -> bool:
         """Return true when DB rejected duplicate active work for the same tenant binding."""
@@ -100,9 +139,14 @@ class SchedulerService:
             ]
 
     def _active_binding_query(self) -> Select[IntegrationBindingRow]:
-        """Select active bindings joined to active tenants so queue planning remains tenant-safe."""
+        """Select active bindings joined to active tenants, ordered deterministically for stable planning."""
         return (
             select(IntegrationBindingRow)
             .join(TenantRow, TenantRow.id == IntegrationBindingRow.tenant_id)
             .where(TenantRow.is_active.is_(True), IntegrationBindingRow.is_active.is_(True))
+            .order_by(
+                IntegrationBindingRow.tenant_id,
+                IntegrationBindingRow.source_system,
+                IntegrationBindingRow.target_system,
+            )
         )
