@@ -1,0 +1,22 @@
+services:
+  app:
+    build: .
+    command: ["python", "main.py"]
+    environment:
+      SYNC_DB_PATH: /app/data/app_sync.db
+    volumes:
+      - ./data:/app/data
+
+  demo:
+    build: .
+    command: ["python", "demo_lifecycle.py"]
+    environment:
+      SYNC_DB_PATH: /app/data/demo_sync.db
+    volumes:
+      - ./data:/app/data
+
+  test:
+    build: .
+    command: ["pytest", "-q"]
+    environment:
+      SYNC_DB_PATH: /tmp/test_sync.db

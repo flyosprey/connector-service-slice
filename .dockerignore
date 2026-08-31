@@ -1,0 +1,13 @@
+.venv
+__pycache__
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache
+.idea
+.vscode
+*.db
+*.sqlite
+*.sqlite3
+.git
+.gitignore

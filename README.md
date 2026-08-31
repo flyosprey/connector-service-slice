@@ -20,12 +20,6 @@ uv run pytest -q
 uv run python main.py
 ```
 
-## Or the local demonstration flow script
-
-```bash
-uv run python demo_lifecycle.py
-```
-
 Optional:
 
 ```bash
@@ -47,6 +41,55 @@ same database therefore performs no source work and prints:
 
 ```text
 scheduled=0 processed=0 exported=0
+```
+
+To sync additional invoices, add more entries to
+`fixtures/demo_invoices.json`. Each entry needs a unique `source_id` and the
+same `tenant_id`/`source_system` values as the existing fixtures
+(`tenant_a`/`source_a`) so it is picked up by the bootstrapped binding. Use a
+fresh `SYNC_DB_PATH` (or delete the existing database) so the added invoices
+aren't skipped as already-synced.
+
+## Docker
+
+Use `docker compose` to build and run the sync pipeline. If your environment
+only has the standalone `docker-compose` binary, the equivalent commands work
+the same way:
+
+The `app` and `demo` services bind-mount `./data` from the repo root into
+`/app/data`. SQLite creates the persistent database at `./data/sync.db`.
+On Linux hosts where Docker runs as root, run `mkdir -p data && chmod 777 data`
+before the first run so the non-root container user can write to the directory.
+
+Run the pipeline:
+
+```bash
+docker compose run --rm app
+```
+
+On first run, `./data/sync.db` is initialized on the host:
+
+```text
+scheduled=1 processed=3 exported=3
+```
+
+Subsequent runs against the same database perform no duplicate work:
+
+```text
+scheduled=0 processed=0 exported=0
+```
+
+Run test suite inside container (uses an isolated, ephemeral database path
+and never touches `./data`):
+
+```bash
+docker compose run --rm test
+```
+
+To reset the persisted database, remove the data directory:
+
+```bash
+rm -rf data
 ```
 
 ## Retry behavior
