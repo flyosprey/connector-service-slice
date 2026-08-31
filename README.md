@@ -20,6 +20,12 @@ uv run pytest -q
 uv run python main.py
 ```
 
+## Or the local demonstration flow script
+
+```bash
+uv run python demo_lifecycle.py
+```
+
 Optional:
 
 ```bash
